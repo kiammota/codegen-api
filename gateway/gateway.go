@@ -17,9 +17,16 @@ type Gateway struct {
 }
 
 // New creates a Gateway with an empty in-memory store.
+// New creates a Gateway with an empty in-memory store.
 func New() *Gateway {
+	gin.SetMode(gin.ReleaseMode)
+
+	router := gin.New()
+	router.Use(gin.Recovery())
+	router.SetTrustedProxies(nil)
+
 	return &Gateway{
-		router: gin.Default(),
+		router: router,
 		codes:  make(map[string]models.Code),
 		owners: make(map[string]string),
 	}

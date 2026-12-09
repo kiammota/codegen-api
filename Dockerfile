@@ -1,8 +1,9 @@
-FROM golang:1.21-alpine3.20
+FROM golang:1.26.12-alpine AS builder
 
 WORKDIR /app
 
 COPY go.mod go.sum ./
+
 RUN go mod download
 
 COPY . .
@@ -15,6 +16,6 @@ WORKDIR /app
 
 COPY --from=builder /app/codegen-api .
 
-EXPOSE 8080
+EXPOSE 3060
 
 CMD ["./codegen-api"]

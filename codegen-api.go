@@ -16,7 +16,10 @@ func main() {
 	app := gateway.New()
 	app.RegisterRoutes()
 
-	log.Printf("Codegen API listening on %s", addr)
+	log.Println("🚀 Codegen API is up and running")
+	log.Printf("🌐 Listening on %s", addr)
+	log.Println("📦 Service ready to generate and validate codes")
+
 	if err := app.Run(addr); err != nil {
 		log.Fatalf("server stopped: %v", err)
 	}

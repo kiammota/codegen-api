@@ -97,3 +97,10 @@ func (g *Gateway) AuthMiddleware() gin.HandlerFunc {
 		c.Next()
 	}
 }
+
+func (g *Gateway) HandleHealth(ctx *gin.Context) {
+	ctx.JSON(http.StatusOK, gin.H{
+		"status":  "ok",
+		"service": "codegen-api",
+	})
+}
