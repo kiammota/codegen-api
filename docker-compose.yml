@@ -1,0 +1,8 @@
+services:
+  codegen-api:
+    mem_limit: 256m
+    image: nginx:alpine
+    container_name: codegen-api
+    restart: unless-stopped
+    ports:
+      - 3060:3060
