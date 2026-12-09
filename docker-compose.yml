@@ -1,9 +1,30 @@
 services:
+  mongodb:
+    image: mongo:8.0
+    container_name: codegen-mongodb
+    restart: unless-stopped
+    volumes:
+      - mongodb_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
   codegen-api:
     build: .
     image: codegen-api:latest
     container_name: codegen-api
+    restart: unless-stopped
     ports:
       - "3060:3060"
+    environment:
+      CODEGEN_ADDR: ":3060"
+      MONGODB_URI: "mongodb://mongodb:27017/?serverSelectionTimeoutMS=5000"
+    depends_on:
+      mongodb:
+        condition: service_healthy
     mem_limit: 256m
-    restart: unless-stopped
+
+volumes:
+  mongodb_data:

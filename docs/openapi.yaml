@@ -2,7 +2,11 @@ openapi: 3.1.0
 info:
   title: Codegen API
   version: 1.0.0
-  description: API for generating, retrieving, validating, and deleting temporary codes.
+  description: >-
+    API for generating, retrieving, validating, and revoking temporary codes.
+    Each owner can have one active code at a time. Codes lasting up to three
+    minutes are stored in process memory; longer-lived codes are persisted in
+    MongoDB database codegen-codes.
 
 servers:
   - url: http://localhost:3060
@@ -12,9 +16,9 @@ tags:
   - name: Health
     description: Service health checks
   - name: Code generation
-    description: Create temporary codes and access credentials
+    description: Generate temporary codes and access credentials
   - name: Codes
-    description: Retrieve, validate, and delete generated codes
+    description: Retrieve, validate, and revoke generated codes
 
 paths:
   /codegen:
@@ -37,8 +41,13 @@ paths:
     post:
       tags:
         - Code generation
-      summary: Generate a temporary code
-      description: Creates a code for the specified owner and returns an access token used by the protected endpoints.
+      summary: Generate a code for an owner
+      description: >-
+        Generates a temporary code and an access token for the specified owner.
+        The generated code is included in this response. An owner with an active
+        code receives HTTP 409; the active code is not replaced. Codes with a
+        lifetime of up to 180 seconds stay in process memory. Longer-lived codes
+        are stored in MongoDB database codegen-codes.
       operationId: createCode
       requestBody:
         required: true
@@ -49,22 +58,44 @@ paths:
             example:
               owner: user-123
               digits: 6
-              expiration_seconds: 3600
+              expiration_seconds: 300
       responses:
-        '200':
+        '201':
           description: The code was generated successfully.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/CreateCodeResponse'
               example:
-                message: Code generated successfully
+                message: code generated successfully
                 owner: user-123
+                code: '482193'
                 token: opaque-access-token
                 created_at: '2026-12-09T17:00:00Z'
-                expiration_seconds: 3600
+                expires_at: '2026-12-09T17:05:00Z'
+                expiration_seconds: 300
         '400':
           description: The request body is invalid or one or more fields violate their constraints.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error: invalid request body
+        '409':
+          description: The owner already has an active code.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: A cryptographic operation failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: MongoDB or code storage is unavailable.
           content:
             application/json:
               schema:
@@ -75,7 +106,9 @@ paths:
       tags:
         - Codes
       summary: Retrieve the authenticated code
-      description: Returns the code associated with the access token supplied in the Authorization header.
+      description: >-
+        Returns the code associated with the Bearer token. The token must be
+        valid and the code must not have expired.
       operationId: getCurrentCode
       security:
         - BearerAuth: []
@@ -90,35 +123,46 @@ paths:
                 owner: user-123
                 code: '482193'
                 created_at: '2026-12-09T17:00:00Z'
-                expiration_seconds: 3600
+                expires_at: '2026-12-09T17:05:00Z'
+                expiration_seconds: 300
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '503':
+          description: MongoDB or code storage is unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
     delete:
       tags:
         - Codes
-      summary: Delete the authenticated code
-      description: Deletes the code associated with the supplied access token.
+      summary: Revoke the authenticated code
+      description: >-
+        Deletes the code associated with the Bearer token and invalidates that
+        token. No response body is returned on success.
       operationId: deleteCurrentCode
       security:
         - BearerAuth: []
       responses:
         '204':
-          description: The code was deleted successfully. No response body is returned.
+          description: The code was deleted successfully.
         '401':
-          description: The access token is invalid or expired, or authentication failed.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-              example:
-                error: invalid or expired access token
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: The code was already removed.
+        '503':
+          description: MongoDB or code storage is unavailable.
 
   /code/validate:
     post:
       tags:
         - Codes
       summary: Validate a code
-      description: Compares the submitted code with the code associated with the access token. A mismatch returns valid=false; it is not an authentication error.
+      description: >-
+        Compares the submitted code with the active code associated with the
+        Bearer token. A mismatch returns HTTP 200 with valid=false. A missing,
+        invalid, or expired access token returns HTTP 401.
       operationId: validateCode
       security:
         - BearerAuth: []
@@ -154,6 +198,8 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '503':
+          description: MongoDB or code storage is unavailable.
 
 components:
   securitySchemes:
@@ -161,7 +207,9 @@ components:
       type: http
       scheme: bearer
       bearerFormat: opaque token
-      description: 'Access token returned by POST /codegen. Send it as Authorization: Bearer <token>.'
+      description: >-
+        Access token returned by POST /codegen. Send it in the
+        Authorization header as Bearer <token>.
 
   schemas:
     HealthResponse:
@@ -199,7 +247,7 @@ components:
           type: integer
           format: uint64
           minimum: 1
-          maximum: 18446744073709551615
+          maximum: 9223372036
           description: Code lifetime in seconds.
 
     CreateCodeResponse:
@@ -207,8 +255,10 @@ components:
       required:
         - message
         - owner
+        - code
         - token
         - created_at
+        - expires_at
         - expiration_seconds
       properties:
         message:
@@ -217,6 +267,9 @@ components:
         owner:
           type: string
           description: Owner identifier associated with the generated code.
+        code:
+          type: string
+          description: Generated code. Kept as a string to preserve leading zeros.
         token:
           type: string
           description: Access token required by the protected endpoints.
@@ -224,11 +277,15 @@ components:
           type: string
           format: date-time
           description: Date and time when the code was created.
+        expires_at:
+          type: string
+          format: date-time
+          description: Absolute date and time when the code expires.
         expiration_seconds:
           type: integer
           format: uint64
           minimum: 1
-          maximum: 18446744073709551615
+          maximum: 9223372036
           description: Code lifetime in seconds.
 
     CurrentCodeResponse:
@@ -237,6 +294,7 @@ components:
         - owner
         - code
         - created_at
+        - expires_at
         - expiration_seconds
       properties:
         owner:
@@ -249,11 +307,15 @@ components:
           type: string
           format: date-time
           description: Date and time when the code was created.
+        expires_at:
+          type: string
+          format: date-time
+          description: Absolute date and time when the code expires.
         expiration_seconds:
           type: integer
           format: uint64
           minimum: 1
-          maximum: 18446744073709551615
+          maximum: 9223372036
           description: Code lifetime in seconds.
 
     ValidateCodeRequest:
@@ -263,7 +325,7 @@ components:
       properties:
         code:
           type: string
-          description: Code submitted for validation.
+          description: Code submitted for validation. Send it as a string, including any leading zeros.
 
     ValidateCodeResponse:
       type: object
@@ -272,10 +334,12 @@ components:
       properties:
         valid:
           type: boolean
-          description: Whether the submitted code matches the authenticated code.
+          description: Whether the submitted code matches the authenticated active code.
 
     ErrorResponse:
       type: object
+      required:
+        - error
       properties:
         error:
           type: string
@@ -288,3 +352,5 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error: invalid or expired access token

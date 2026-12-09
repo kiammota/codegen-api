@@ -140,7 +140,7 @@ func TestExpiredCodeIsRemoved(t *testing.T) {
 	app.RegisterRoutes()
 
 	app.mu.Lock()
-	app.codes["expired-token"] = models.Code{Owner: "expired-owner", Code: "123456", CreatedAt: time.Now().Add(-2 * time.Minute), ExpirationSeconds: 60}
+	app.codes["expired-token"] = models.Code{Token: "expired-token", Owner: "expired-owner", Code: "123456", CreatedAt: time.Now().Add(-2 * time.Minute), ExpirationSeconds: 60}
 	app.owners["expired-owner"] = "expired-token"
 	app.mu.Unlock()
 
