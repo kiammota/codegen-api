@@ -21,6 +21,13 @@ services:
     environment:
       CODEGEN_ADDR: ":3060"
       MONGODB_URI: "mongodb://mongodb:27017/?serverSelectionTimeoutMS=5000"
+    volumes:
+      - codegen_config:/home/appuser/.config
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:3060/codegen"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
     depends_on:
       mongodb:
         condition: service_healthy
@@ -28,3 +35,4 @@ services:
 
 volumes:
   mongodb_data:
+  codegen_config:

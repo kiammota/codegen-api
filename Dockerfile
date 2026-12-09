@@ -1,22 +1,27 @@
-FROM golang:1.26.12-alpine AS builder
+FROM golang:1.26-alpine AS builder
 
 WORKDIR /app
 
 COPY src/go.mod src/go.sum ./
-
 RUN go mod download
 
 COPY src/. .
-
-RUN CGO_ENABLED=0 go build -o codegen-api .
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o codegen-api .
 
 FROM alpine:latest
 
+RUN apk --no-cache add ca-certificates wget \
+    && adduser -D -u 10001 appuser \
+    && mkdir -p /app /home/appuser/.config \
+    && chown -R appuser:appuser /app /home/appuser
+
 WORKDIR /app
+COPY --from=builder --chown=appuser:appuser /app/codegen-api .
 
-RUN apk --no-cache add ca-certificates
+ENV HOME=/home/appuser
+ENV XDG_CONFIG_HOME=/home/appuser/.config
 
-COPY --from=builder /app/codegen-api .
+USER appuser
 
 EXPOSE 3060
 

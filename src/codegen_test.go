@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -13,11 +14,18 @@ import (
 
 // memStore is an in-memory Store used only by the tests.
 type memStore struct {
-	mu    sync.Mutex
-	codes map[string]Code
+	mu      sync.Mutex
+	codes   map[string]Code
+	pingErr error
 }
 
 func newMemStore() *memStore { return &memStore{codes: map[string]Code{}} }
+
+func (m *memStore) Ping(_ context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.pingErr
+}
 
 func (m *memStore) Put(_ context.Context, c Code) error {
 	m.mu.Lock()
@@ -45,6 +53,10 @@ func (m *memStore) Delete(_ context.Context, owner string) (bool, error) {
 	return ok, nil
 }
 
+func testLimits() Limits {
+	return defaultConfig().Limits
+}
+
 func call(t *testing.T, h http.Handler, method, path, body string) (int, map[string]any) {
 	t.Helper()
 	req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
@@ -55,9 +67,24 @@ func call(t *testing.T, h http.Handler, method, path, body string) (int, map[str
 	return rec.Code, out
 }
 
+func TestHealth(t *testing.T) {
+	store := newMemStore()
+	h := newServer(store, testLimits())
+
+	if status, out := call(t, h, "GET", "/codegen", ""); status != 200 || out["status"] != "ok" {
+		t.Fatalf("healthy = %d %v", status, out)
+	}
+
+	store.pingErr = errors.New("mongo down")
+	if status, out := call(t, h, "GET", "/codegen", ""); status != 503 || out["status"] != "unavailable" {
+		t.Fatalf("unhealthy = %d %v", status, out)
+	}
+}
+
 func TestGenerateCode(t *testing.T) {
+	maxDigits := testLimits().MaxDigits
 	for _, d := range []int{1, 6, 128} {
-		code, err := generateCode(d)
+		code, err := generateCode(d, maxDigits)
 		if err != nil || len(code) != d {
 			t.Fatalf("generateCode(%d) = %q, %v", d, code, err)
 		}
@@ -68,19 +95,19 @@ func TestGenerateCode(t *testing.T) {
 		}
 	}
 	for _, d := range []int{0, -1, 129} {
-		if _, err := generateCode(d); err == nil {
+		if _, err := generateCode(d, maxDigits); err == nil {
 			t.Fatalf("generateCode(%d) should fail", d)
 		}
 	}
 }
 
 func TestRaw(t *testing.T) {
-	h := newServer(newMemStore())
+	h := newServer(newMemStore(), testLimits())
 	status, out := call(t, h, "POST", "/codegen/raw", `{"digits":8}`)
 	if status != 200 || len(out["code"].(string)) != 8 {
 		t.Fatalf("raw = %d %v", status, out)
 	}
-	for _, body := range []string{`{}`, `{"digits":0}`, `{"digits":129}`, `nope`} {
+	for _, body := range []string{`{}`, `{"digits":0}`, `{"digits":129}`, `nope`, `{"digits":6}extra`} {
 		if status, _ := call(t, h, "POST", "/codegen/raw", body); status != 400 {
 			t.Fatalf("raw %s = %d, want 400", body, status)
 		}
@@ -89,7 +116,7 @@ func TestRaw(t *testing.T) {
 
 func TestCreateReplacesExistingCode(t *testing.T) {
 	store := newMemStore()
-	h := newServer(store)
+	h := newServer(store, testLimits())
 
 	_, first := call(t, h, "POST", "/codegen", `{"owner":"ana","digits":10}`)
 	status, second := call(t, h, "POST", "/codegen", `{"owner":"ana","digits":10}`)
@@ -114,10 +141,11 @@ func TestCreateReplacesExistingCode(t *testing.T) {
 }
 
 func TestCreateValidation(t *testing.T) {
-	h := newServer(newMemStore())
+	h := newServer(newMemStore(), testLimits())
 	for _, body := range []string{
 		`{"digits":6}`,
 		`{"owner":"a"}`,
+		`{"owner":"a","digits":6,"expiration_seconds":0}`,
 		`{"owner":"a","digits":6,"expiration_seconds":-1}`,
 		`{"owner":"a","digits":6,"expiration_seconds":99999999999}`,
 	} {
@@ -127,8 +155,26 @@ func TestCreateValidation(t *testing.T) {
 	}
 }
 
+func TestCustomLimitsEnforced(t *testing.T) {
+	limits := testLimits()
+	limits.MaxDigits = 4
+	limits.MaxOwnerLength = 5
+	limits.MaxExpirationSeconds = 60
+	h := newServer(newMemStore(), limits)
+
+	if status, _ := call(t, h, "POST", "/codegen/raw", `{"digits":5}`); status != 400 {
+		t.Fatalf("raw above custom max_digits = %d, want 400", status)
+	}
+	if status, _ := call(t, h, "POST", "/codegen", `{"owner":"abcdef","digits":4}`); status != 400 {
+		t.Fatalf("create above custom max_owner_length = %d, want 400", status)
+	}
+	if status, _ := call(t, h, "POST", "/codegen", `{"owner":"abc","digits":4,"expiration_seconds":61}`); status != 400 {
+		t.Fatalf("create above custom max_expiration_seconds = %d, want 400", status)
+	}
+}
+
 func TestValidateConsumesCode(t *testing.T) {
-	h := newServer(newMemStore())
+	h := newServer(newMemStore(), testLimits())
 	_, c := call(t, h, "POST", "/codegen", `{"owner":"bia","digits":6}`)
 	body := `{"owner":"bia","code":"` + c["code"].(string) + `"}`
 	if _, out := call(t, h, "POST", "/codegen/validate", body); out["valid"] != true {
@@ -141,7 +187,7 @@ func TestValidateConsumesCode(t *testing.T) {
 
 func TestExpiredCodeIsInvalid(t *testing.T) {
 	store := newMemStore()
-	s := &server{store: store, now: time.Now}
+	s := &server{store: store, limits: testLimits(), now: time.Now}
 	h := func() http.Handler {
 		mux := http.NewServeMux()
 		mux.HandleFunc("POST /codegen/validate", s.validate)
@@ -154,7 +200,7 @@ func TestExpiredCodeIsInvalid(t *testing.T) {
 }
 
 func TestDelete(t *testing.T) {
-	h := newServer(newMemStore())
+	h := newServer(newMemStore(), testLimits())
 	call(t, h, "POST", "/codegen", `{"owner":"davi","digits":6}`)
 	if status, _ := call(t, h, "DELETE", "/codegen/davi", ""); status != 204 {
 		t.Fatalf("delete = %d, want 204", status)

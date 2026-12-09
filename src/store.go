@@ -19,6 +19,8 @@ type Code struct {
 
 // Store is the only thing the handlers know about storage.
 type Store interface {
+	// Ping verifies that the backing storage is reachable.
+	Ping(ctx context.Context) error
 	// Put saves the code for its owner, replacing any previous one.
 	Put(ctx context.Context, c Code) error
 	// Take deletes the owner's code if it matches and has not expired.
@@ -31,6 +33,9 @@ type Store interface {
 type mongoStore struct{ col *mongo.Collection }
 
 func newMongoStore(ctx context.Context, col *mongo.Collection) (*mongoStore, error) {
+	if err := col.Database().Client().Ping(ctx, nil); err != nil {
+		return nil, err
+	}
 	// TTL index: MongoDB removes documents once expires_at has passed.
 	// (Its background job runs about once a minute, so Take also checks expiry.)
 	_, err := col.Indexes().CreateOne(ctx, mongo.IndexModel{
@@ -41,6 +46,10 @@ func newMongoStore(ctx context.Context, col *mongo.Collection) (*mongoStore, err
 		return nil, err
 	}
 	return &mongoStore{col: col}, nil
+}
+
+func (s *mongoStore) Ping(ctx context.Context) error {
+	return s.col.Database().Client().Ping(ctx, nil)
 }
 
 func (s *mongoStore) Put(ctx context.Context, c Code) error {

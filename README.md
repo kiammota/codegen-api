@@ -15,23 +15,44 @@ docker compose up --build -d        # API + MongoDB em http://localhost:3060
 cd src && go run .
 ```
 
-| Variável | Padrão | |
+| Variável | Padrão | Descrição |
 |---|---|---|
-| `CODEGEN_ADDR` | `:3060` | endereço HTTP |
+| `CODEGEN_ADDR` | `:3060` | endereço HTTP (não fica no TOML) |
 | `MONGODB_URI` | `mongodb://localhost:27017` | conexão com o MongoDB |
+| `CODEGEN_CONFIG` | auto (`UserConfigDir/codegen.toml`) | caminho alternativo do arquivo TOML |
+
+## Configuração (`codegen.toml`)
+
+Na primeira execução, se o arquivo não existir, a API cria automaticamente o `codegen.toml` no diretório padrão de configuração do sistema:
+
+- **Linux**: `~/.config/codegen.toml` (ou `$XDG_CONFIG_HOME/codegen.toml`)
+- **Windows**: `%AppData%\codegen.toml`
+- **macOS**: `~/Library/Application Support/codegen.toml`
+
+O arquivo contém **apenas limites operacionais** (porta/endereço continuam exclusivamente em `CODEGEN_ADDR`):
+
+```toml
+[limits]
+max_digits = 128
+max_owner_length = 4096
+default_expiration_seconds = 300
+max_expiration_seconds = 2592000
+max_body_bytes = 1048576
+```
+
+Valores inválidos (ex.: `max_digits < 1` ou `default_expiration_seconds > max_expiration_seconds`) ou chaves desconhecidas impedem a subida da API logo na inicialização.
 
 ## Endpoints
 
 | Método | Rota | Corpo | Resposta |
 |---|---|---|---|
-| `GET` | `/codegen` | – | `200 {"status":"ok"}` |
+| `GET` | `/codegen` | – | `200 {"status":"ok"}` ou `503 {"status":"unavailable"}` |
 | `POST` | `/codegen/raw` | `{"digits": 6}` | `200 {"code":"084291"}` (não guarda nada) |
 | `POST` | `/codegen` | `{"owner":"user-123","digits":6,"expiration_seconds":300}` | `201 {"owner","code","expires_at"}` (substitui o código do owner) |
 | `POST` | `/codegen/validate` | `{"owner":"user-123","code":"084291"}` | `200 {"valid":true\|false}` |
 | `DELETE` | `/codegen/{owner}` | – | `204`, ou `404` se o owner não tem código |
 
-Regras: `digits` de 1 a 128; `owner` de 1 a 4096 caracteres; `expiration_seconds` opcional (padrão 300, máximo 2592000 = 30 dias).
-Erros: `400` entrada inválida, `503` MongoDB indisponível. O código é sempre uma string (preserva zeros à esquerda).
+Erros: `400` entrada inválida, `413` corpo maior que `max_body_bytes`, `503` MongoDB indisponível. O código é sempre uma string (preserva zeros à esquerda).
 
 ## Testes
 
