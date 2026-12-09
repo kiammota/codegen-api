@@ -1,0 +1,30 @@
+meta {
+  name: Create expiration above 30 days
+  type: http
+  seq: 9
+}
+
+post {
+  url: {{baseUrl}}/codegen
+  body: json
+  auth: none
+}
+
+body:json {
+  {
+    "owner": "bruno-bad",
+    "digits": 6,
+    "expiration_seconds": 2592001
+  }
+}
+
+assert {
+  res.status: eq 400
+}
+
+tests {
+  test("returns an error message", function () {
+    expect(res.body.error).to.be.a("string");
+    expect(res.body.error).to.not.be.empty;
+  });
+}

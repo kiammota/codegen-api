@@ -1,0 +1,22 @@
+meta {
+  name: Delete code again
+  type: http
+  seq: 3
+}
+
+delete {
+  url: {{baseUrl}}/codegen/bruno-delete
+  body: none
+  auth: none
+}
+
+assert {
+  res.status: eq 404
+}
+
+tests {
+  test("returns an error message", function () {
+    expect(res.body.error).to.be.a("string");
+    expect(res.body.error).to.not.be.empty;
+  });
+}

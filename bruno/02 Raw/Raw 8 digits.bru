@@ -1,0 +1,31 @@
+meta {
+  name: Raw 8 digits
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{baseUrl}}/codegen/raw
+  body: json
+  auth: none
+}
+
+body:json {
+  {
+    "digits": 8
+  }
+}
+
+assert {
+  res.status: eq 200
+}
+
+tests {
+  test("code has 8 numeric digits", function () {
+    expect(res.body.code).to.be.a("string");
+    expect(res.body.code).to.match(/^[0-9]{8}$/);
+  });
+  test("nothing else is returned", function () {
+    expect(Object.keys(res.body)).to.eql(["code"]);
+  });
+}

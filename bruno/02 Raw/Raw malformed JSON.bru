@@ -1,0 +1,26 @@
+meta {
+  name: Raw malformed JSON
+  type: http
+  seq: 7
+}
+
+post {
+  url: {{baseUrl}}/codegen/raw
+  body: text
+  auth: none
+}
+
+body:text {
+  this is not json
+}
+
+assert {
+  res.status: eq 400
+}
+
+tests {
+  test("returns an error message", function () {
+    expect(res.body.error).to.be.a("string");
+    expect(res.body.error).to.not.be.empty;
+  });
+}

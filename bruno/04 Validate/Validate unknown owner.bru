@@ -1,0 +1,28 @@
+meta {
+  name: Validate unknown owner
+  type: http
+  seq: 3
+}
+
+post {
+  url: {{baseUrl}}/codegen/validate
+  body: json
+  auth: none
+}
+
+body:json {
+  {
+    "owner": "bruno-nobody",
+    "code": "123456"
+  }
+}
+
+assert {
+  res.status: eq 200
+}
+
+tests {
+  test("unknown owner is invalid", function () {
+    expect(res.body).to.eql({ valid: false });
+  });
+}

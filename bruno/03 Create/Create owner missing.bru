@@ -1,0 +1,28 @@
+meta {
+  name: Create owner missing
+  type: http
+  seq: 4
+}
+
+post {
+  url: {{baseUrl}}/codegen
+  body: json
+  auth: none
+}
+
+body:json {
+  {
+    "digits": 6
+  }
+}
+
+assert {
+  res.status: eq 400
+}
+
+tests {
+  test("returns an error message", function () {
+    expect(res.body.error).to.be.a("string");
+    expect(res.body.error).to.not.be.empty;
+  });
+}

@@ -1,0 +1,42 @@
+meta {
+  name: Create code (first)
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{baseUrl}}/codegen
+  body: json
+  auth: none
+}
+
+body:json {
+  {
+    "owner": "bruno-owner",
+    "digits": 6,
+    "expiration_seconds": 60
+  }
+}
+
+assert {
+  res.status: eq 201
+}
+
+script:post-response {
+  bru.setVar("firstCode", res.body.code);
+}
+
+tests {
+  test("returns owner, 6-digit code and expires_at", function () {
+    expect(res.body.owner).to.equal("bruno-owner");
+    expect(res.body.code).to.match(/^[0-9]{6}$/);
+    expect(res.body.expires_at).to.be.a("string");
+  });
+  test("expires about 60s from now", function () {
+    const diff = (new Date(res.body.expires_at) - Date.now()) / 1000;
+    expect(diff).to.be.within(50, 65);
+  });
+  test("does not return a token", function () {
+    expect(res.body).to.not.have.property("token");
+  });
+}

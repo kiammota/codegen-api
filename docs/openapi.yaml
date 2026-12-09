@@ -1,356 +1,95 @@
 openapi: 3.1.0
 info:
   title: Codegen API
-  version: 1.0.0
-  description: >-
-    API for generating, retrieving, validating, and revoking temporary codes.
-    Each owner can have one active code at a time. Codes lasting up to three
-    minutes are stored in process memory; longer-lived codes are persisted in
-    MongoDB database codegen-codes.
-
+  version: 2.0.0
+  description: Gera, valida e revoga códigos numéricos temporários por owner. Um owner tem no máximo um código; gerar outro substitui o anterior.
 servers:
   - url: http://localhost:3060
-    description: Local development server
-
-tags:
-  - name: Health
-    description: Service health checks
-  - name: Code generation
-    description: Generate temporary codes and access credentials
-  - name: Codes
-    description: Retrieve, validate, and revoke generated codes
-
 paths:
   /codegen:
     get:
-      tags:
-        - Health
-      summary: Check API health
-      operationId: getHealth
+      summary: Health check
       responses:
         '200':
-          description: The API is operational.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HealthResponse'
-              example:
-                status: ok
-                service: codegen-api
-
+          description: OK
     post:
-      tags:
-        - Code generation
-      summary: Generate a code for an owner
-      description: >-
-        Generates a temporary code and an access token for the specified owner.
-        The generated code is included in this response. An owner with an active
-        code receives HTTP 409; the active code is not replaced. Codes with a
-        lifetime of up to 180 seconds stay in process memory. Longer-lived codes
-        are stored in MongoDB database codegen-codes.
-      operationId: createCode
+      summary: Gera (ou substitui) o código de um owner
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/CreateCodeRequest'
-            example:
-              owner: user-123
-              digits: 6
-              expiration_seconds: 300
+              type: object
+              required: [owner, digits]
+              properties:
+                owner: { type: string, minLength: 1, maxLength: 4096 }
+                digits: { type: integer, minimum: 1, maximum: 128 }
+                expiration_seconds: { type: integer, minimum: 1, maximum: 2592000, default: 300 }
       responses:
         '201':
-          description: The code was generated successfully.
+          description: Código gerado
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/CreateCodeResponse'
-              example:
-                message: code generated successfully
-                owner: user-123
-                code: '482193'
-                token: opaque-access-token
-                created_at: '2026-12-09T17:00:00Z'
-                expires_at: '2026-12-09T17:05:00Z'
-                expiration_seconds: 300
-        '400':
-          description: The request body is invalid or one or more fields violate their constraints.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-              example:
-                error: invalid request body
-        '409':
-          description: The owner already has an active code.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        '500':
-          description: A cryptographic operation failed.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        '503':
-          description: MongoDB or code storage is unavailable.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-
-  /code/current:
-    get:
-      tags:
-        - Codes
-      summary: Retrieve the authenticated code
-      description: >-
-        Returns the code associated with the Bearer token. The token must be
-        valid and the code must not have expired.
-      operationId: getCurrentCode
-      security:
-        - BearerAuth: []
-      responses:
-        '200':
-          description: The current code was retrieved successfully.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/CurrentCodeResponse'
-              example:
-                owner: user-123
-                code: '482193'
-                created_at: '2026-12-09T17:00:00Z'
-                expires_at: '2026-12-09T17:05:00Z'
-                expiration_seconds: 300
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '503':
-          description: MongoDB or code storage is unavailable.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-
-    delete:
-      tags:
-        - Codes
-      summary: Revoke the authenticated code
-      description: >-
-        Deletes the code associated with the Bearer token and invalidates that
-        token. No response body is returned on success.
-      operationId: deleteCurrentCode
-      security:
-        - BearerAuth: []
-      responses:
-        '204':
-          description: The code was deleted successfully.
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '404':
-          description: The code was already removed.
-        '503':
-          description: MongoDB or code storage is unavailable.
-
-  /code/validate:
+                type: object
+                properties:
+                  owner: { type: string }
+                  code: { type: string }
+                  expires_at: { type: string, format: date-time }
+        '400': { description: Entrada inválida }
+        '503': { description: Armazenamento indisponível }
+  /codegen/raw:
     post:
-      tags:
-        - Codes
-      summary: Validate a code
-      description: >-
-        Compares the submitted code with the active code associated with the
-        Bearer token. A mismatch returns HTTP 200 with valid=false. A missing,
-        invalid, or expired access token returns HTTP 401.
-      operationId: validateCode
-      security:
-        - BearerAuth: []
+      summary: Gera um código sem guardar
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/ValidateCodeRequest'
-            example:
-              code: '482193'
+              type: object
+              required: [digits]
+              properties:
+                digits: { type: integer, minimum: 1, maximum: 128 }
       responses:
         '200':
-          description: The validation request was processed.
+          description: Código gerado
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ValidateCodeResponse'
-              examples:
-                valid:
-                  summary: Submitted code matches
-                  value:
-                    valid: true
-                invalid:
-                  summary: Submitted code does not match
-                  value:
-                    valid: false
-        '400':
-          description: The request body is invalid.
+                type: object
+                properties:
+                  code: { type: string }
+        '400': { description: Entrada inválida }
+  /codegen/validate:
+    post:
+      summary: Valida e consome o código de um owner
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [owner, code]
+              properties:
+                owner: { type: string }
+                code: { type: string }
+      responses:
+        '200':
+          description: Resultado da validação
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '503':
-          description: MongoDB or code storage is unavailable.
-
-components:
-  securitySchemes:
-    BearerAuth:
-      type: http
-      scheme: bearer
-      bearerFormat: opaque token
-      description: >-
-        Access token returned by POST /codegen. Send it in the
-        Authorization header as Bearer <token>.
-
-  schemas:
-    HealthResponse:
-      type: object
-      required:
-        - status
-        - service
-      properties:
-        status:
-          type: string
-          const: ok
-          description: Health status of the API.
-        service:
-          type: string
-          const: codegen-api
-          description: Service identifier.
-
-    CreateCodeRequest:
-      type: object
-      required:
-        - owner
-        - digits
-        - expiration_seconds
-      properties:
-        owner:
-          type: string
-          maxLength: 4096
-          description: Owner identifier associated with the generated code. Maximum length is 4096 characters.
-        digits:
-          type: integer
-          minimum: 1
-          maximum: 128
-          description: Number of digits in the generated code.
-        expiration_seconds:
-          type: integer
-          format: uint64
-          minimum: 1
-          maximum: 9223372036
-          description: Code lifetime in seconds.
-
-    CreateCodeResponse:
-      type: object
-      required:
-        - message
-        - owner
-        - code
-        - token
-        - created_at
-        - expires_at
-        - expiration_seconds
-      properties:
-        message:
-          type: string
-          description: Result message.
-        owner:
-          type: string
-          description: Owner identifier associated with the generated code.
-        code:
-          type: string
-          description: Generated code. Kept as a string to preserve leading zeros.
-        token:
-          type: string
-          description: Access token required by the protected endpoints.
-        created_at:
-          type: string
-          format: date-time
-          description: Date and time when the code was created.
-        expires_at:
-          type: string
-          format: date-time
-          description: Absolute date and time when the code expires.
-        expiration_seconds:
-          type: integer
-          format: uint64
-          minimum: 1
-          maximum: 9223372036
-          description: Code lifetime in seconds.
-
-    CurrentCodeResponse:
-      type: object
-      required:
-        - owner
-        - code
-        - created_at
-        - expires_at
-        - expiration_seconds
-      properties:
-        owner:
-          type: string
-          description: Owner identifier associated with the code.
-        code:
-          type: string
-          description: Generated code.
-        created_at:
-          type: string
-          format: date-time
-          description: Date and time when the code was created.
-        expires_at:
-          type: string
-          format: date-time
-          description: Absolute date and time when the code expires.
-        expiration_seconds:
-          type: integer
-          format: uint64
-          minimum: 1
-          maximum: 9223372036
-          description: Code lifetime in seconds.
-
-    ValidateCodeRequest:
-      type: object
-      required:
-        - code
-      properties:
-        code:
-          type: string
-          description: Code submitted for validation. Send it as a string, including any leading zeros.
-
-    ValidateCodeResponse:
-      type: object
-      required:
-        - valid
-      properties:
-        valid:
-          type: boolean
-          description: Whether the submitted code matches the authenticated active code.
-
-    ErrorResponse:
-      type: object
-      required:
-        - error
-      properties:
-        error:
-          type: string
-          description: Error description.
-
-  responses:
-    Unauthorized:
-      description: Missing, invalid, or expired access token.
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/ErrorResponse'
-          example:
-            error: invalid or expired access token
+                type: object
+                properties:
+                  valid: { type: boolean }
+        '400': { description: Entrada inválida }
+        '503': { description: Armazenamento indisponível }
+  /codegen/{owner}:
+    delete:
+      summary: Revoga o código de um owner
+      parameters:
+        - { name: owner, in: path, required: true, schema: { type: string } }
+      responses:
+        '204': { description: Removido }
+        '404': { description: Owner sem código }
+        '503': { description: Armazenamento indisponível }

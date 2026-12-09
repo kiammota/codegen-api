@@ -1,0 +1,32 @@
+meta {
+  name: Create code to delete
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{baseUrl}}/codegen
+  body: json
+  auth: none
+}
+
+body:json {
+  {
+    "owner": "bruno-delete",
+    "digits": 6
+  }
+}
+
+assert {
+  res.status: eq 201
+}
+
+script:post-response {
+  bru.setVar("deleteCode", res.body.code);
+}
+
+tests {
+  test("code created", function () {
+    expect(res.body.owner).to.equal("bruno-delete");
+  });
+}

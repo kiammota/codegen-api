@@ -1,0 +1,26 @@
+meta {
+  name: Create malformed JSON
+  type: http
+  seq: 10
+}
+
+post {
+  url: {{baseUrl}}/codegen
+  body: text
+  auth: none
+}
+
+body:text {
+  { "owner": 
+}
+
+assert {
+  res.status: eq 400
+}
+
+tests {
+  test("returns an error message", function () {
+    expect(res.body.error).to.be.a("string");
+    expect(res.body.error).to.not.be.empty;
+  });
+}

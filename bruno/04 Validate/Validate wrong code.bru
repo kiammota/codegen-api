@@ -1,0 +1,28 @@
+meta {
+  name: Validate wrong code
+  type: http
+  seq: 2
+}
+
+post {
+  url: {{baseUrl}}/codegen/validate
+  body: json
+  auth: none
+}
+
+body:json {
+  {
+    "owner": "bruno-owner",
+    "code": "not-the-code"
+  }
+}
+
+assert {
+  res.status: eq 200
+}
+
+tests {
+  test("wrong code is invalid", function () {
+    expect(res.body).to.eql({ valid: false });
+  });
+}

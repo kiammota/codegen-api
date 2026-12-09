@@ -1,0 +1,33 @@
+meta {
+  name: Create code expiring in 1s
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{baseUrl}}/codegen
+  body: json
+  auth: none
+}
+
+body:json {
+  {
+    "owner": "bruno-expire",
+    "digits": 6,
+    "expiration_seconds": 1
+  }
+}
+
+assert {
+  res.status: eq 201
+}
+
+script:post-response {
+  bru.setVar("expiringCode", res.body.code);
+}
+
+tests {
+  test("code created", function () {
+    expect(res.body.code).to.match(/^[0-9]{6}$/);
+  });
+}

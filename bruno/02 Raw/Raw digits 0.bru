@@ -1,0 +1,28 @@
+meta {
+  name: Raw digits 0
+  type: http
+  seq: 4
+}
+
+post {
+  url: {{baseUrl}}/codegen/raw
+  body: json
+  auth: none
+}
+
+body:json {
+  {
+    "digits": 0
+  }
+}
+
+assert {
+  res.status: eq 400
+}
+
+tests {
+  test("returns an error message", function () {
+    expect(res.body.error).to.be.a("string");
+    expect(res.body.error).to.not.be.empty;
+  });
+}

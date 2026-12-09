@@ -1,0 +1,29 @@
+meta {
+  name: Create code (default expiration)
+  type: http
+  seq: 3
+}
+
+post {
+  url: {{baseUrl}}/codegen
+  body: json
+  auth: none
+}
+
+body:json {
+  {
+    "owner": "bruno-default-exp",
+    "digits": 4
+  }
+}
+
+assert {
+  res.status: eq 201
+}
+
+tests {
+  test("expires about 300s from now", function () {
+    const diff = (new Date(res.body.expires_at) - Date.now()) / 1000;
+    expect(diff).to.be.within(290, 305);
+  });
+}

@@ -1,0 +1,28 @@
+meta {
+  name: Validate replaced (old) code
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{baseUrl}}/codegen/validate
+  body: json
+  auth: none
+}
+
+body:json {
+  {
+    "owner": "bruno-owner",
+    "code": "{{firstCode}}"
+  }
+}
+
+assert {
+  res.status: eq 200
+}
+
+tests {
+  test("old code is no longer valid", function () {
+    expect(res.body).to.eql({ valid: false });
+  });
+}

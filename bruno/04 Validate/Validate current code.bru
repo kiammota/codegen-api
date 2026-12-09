@@ -1,0 +1,28 @@
+meta {
+  name: Validate current code
+  type: http
+  seq: 7
+}
+
+post {
+  url: {{baseUrl}}/codegen/validate
+  body: json
+  auth: none
+}
+
+body:json {
+  {
+    "owner": "bruno-owner",
+    "code": "{{secondCode}}"
+  }
+}
+
+assert {
+  res.status: eq 200
+}
+
+tests {
+  test("current code is valid", function () {
+    expect(res.body).to.eql({ valid: true });
+  });
+}

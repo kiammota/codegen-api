@@ -1,0 +1,26 @@
+meta {
+  name: Validate malformed JSON
+  type: http
+  seq: 6
+}
+
+post {
+  url: {{baseUrl}}/codegen/validate
+  body: text
+  auth: none
+}
+
+body:text {
+  nope
+}
+
+assert {
+  res.status: eq 400
+}
+
+tests {
+  test("returns an error message", function () {
+    expect(res.body.error).to.be.a("string");
+    expect(res.body.error).to.not.be.empty;
+  });
+}

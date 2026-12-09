@@ -1,0 +1,28 @@
+meta {
+  name: Validate after delete
+  type: http
+  seq: 4
+}
+
+post {
+  url: {{baseUrl}}/codegen/validate
+  body: json
+  auth: none
+}
+
+body:json {
+  {
+    "owner": "bruno-delete",
+    "code": "{{deleteCode}}"
+  }
+}
+
+assert {
+  res.status: eq 200
+}
+
+tests {
+  test("deleted code is invalid", function () {
+    expect(res.body).to.eql({ valid: false });
+  });
+}

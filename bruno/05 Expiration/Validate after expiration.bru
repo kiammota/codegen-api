@@ -1,0 +1,32 @@
+meta {
+  name: Validate after expiration
+  type: http
+  seq: 2
+}
+
+post {
+  url: {{baseUrl}}/codegen/validate
+  body: json
+  auth: none
+}
+
+body:json {
+  {
+    "owner": "bruno-expire",
+    "code": "{{expiringCode}}"
+  }
+}
+
+assert {
+  res.status: eq 200
+}
+
+script:pre-request {
+  await bru.sleep(2500);
+}
+
+tests {
+  test("expired code is invalid", function () {
+    expect(res.body).to.eql({ valid: false });
+  });
+}
