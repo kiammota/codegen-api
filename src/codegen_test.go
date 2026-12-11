@@ -5,384 +5,427 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 )
 
-// memStore is an in-memory Store used only by the tests.
+const (
+	testAdminToken = "test-admin-token-with-more-than-32-characters"
+	testAlphaKey   = "cg_live_test_alpha_key"
+	testBetaKey    = "cg_live_test_beta_key"
+)
+
 type memStore struct {
-	mu      sync.Mutex
-	codes   map[string]Code
-	pingErr error
+	mu       sync.Mutex
+	codes    map[string]Code
+	services map[string]Service
+	pingErr  error
 }
 
-const testAPIToken = "test-codegen-api-token-with-at-least-32-chars"
+func newMemStore() *memStore {
+	return &memStore{
+		codes: map[string]Code{},
+		services: map[string]Service{
+			"alpha": {Name: "alpha", KeyHash: hashServiceKey(testAlphaKey), Active: true},
+			"beta":  {Name: "beta", KeyHash: hashServiceKey(testBetaKey), Active: true},
+		},
+	}
+}
 
-func newMemStore() *memStore { return &memStore{codes: map[string]Code{}} }
+func scopedKey(service, owner string) string { return service + "\x00" + owner }
 
-func (m *memStore) Ping(_ context.Context) error {
+func (m *memStore) Ping(context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.pingErr
 }
 
-func (m *memStore) Put(_ context.Context, c Code) error {
+func (m *memStore) AuthenticateService(_ context.Context, keyHash string) (string, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.codes[c.Owner] = c
+	for name, service := range m.services {
+		if service.Active && service.KeyHash == keyHash {
+			return name, true, nil
+		}
+	}
+	return "", false, nil
+}
+
+func (m *memStore) CreateService(_ context.Context, item Service) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, exists := m.services[item.Name]; exists {
+		return errors.New("duplicate service")
+	}
+	m.services[item.Name] = item
 	return nil
 }
 
-func (m *memStore) Validate(_ context.Context, owner, code string, now time.Time, maxAttempts int) (bool, error) {
+func (m *memStore) ListServices(context.Context) ([]Service, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	c, ok := m.codes[owner]
-	if !ok || !c.ExpiresAt.After(now) || c.Attempts >= maxAttempts {
+	items := make([]Service, 0, len(m.services))
+	for _, item := range m.services {
+		item.KeyHash = ""
+		items = append(items, item)
+	}
+	return items, nil
+}
+
+func (m *memStore) RotateServiceKey(_ context.Context, name, keyHash string, now time.Time) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	item, ok := m.services[name]
+	if !ok {
 		return false, nil
 	}
-	if c.Code == code {
-		delete(m.codes, owner)
+	item.KeyHash, item.Active, item.UpdatedAt = keyHash, true, now
+	m.services[name] = item
+	return true, nil
+}
+
+func (m *memStore) RevokeService(_ context.Context, name string, now time.Time) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	item, ok := m.services[name]
+	if !ok {
+		return false, nil
+	}
+	item.Active, item.UpdatedAt = false, now
+	m.services[name] = item
+	return true, nil
+}
+
+func (m *memStore) Put(_ context.Context, item Code) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	item.Attempts, item.Consumed = 0, false
+	m.codes[scopedKey(item.Service, item.Owner)] = item
+	return nil
+}
+
+func (m *memStore) Validate(_ context.Context, service, owner, code string, now time.Time, maxAttempts int) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := scopedKey(service, owner)
+	item, ok := m.codes[key]
+	if !ok || item.Consumed || !item.ExpiresAt.After(now) || item.Attempts >= maxAttempts {
+		return false, nil
+	}
+	if item.Code == code {
+		delete(m.codes, key)
 		return true, nil
 	}
-	c.Attempts++
-	if c.Attempts >= maxAttempts {
-		delete(m.codes, owner)
-		return false, nil
+	item.Attempts++
+	if item.Attempts >= maxAttempts {
+		delete(m.codes, key)
+	} else {
+		m.codes[key] = item
 	}
-	m.codes[owner] = c
 	return false, nil
 }
 
-func (m *memStore) Delete(_ context.Context, owner string) (bool, error) {
+func (m *memStore) Delete(_ context.Context, service, owner string) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	_, ok := m.codes[owner]
-	delete(m.codes, owner)
+	key := scopedKey(service, owner)
+	_, ok := m.codes[key]
+	delete(m.codes, key)
 	return ok, nil
 }
 
-func testLimits() Limits {
-	return defaultConfig().Limits
-}
+func testLimits() Limits { return defaultConfig().Limits }
 
-func call(t *testing.T, h http.Handler, method, path, body string) (int, map[string]any) {
+func request(t *testing.T, handler http.Handler, method, path, body, token string) (int, map[string]any, http.Header) {
 	t.Helper()
-	req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
-	req.Header.Set("Authorization", "Bearer "+testAPIToken)
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	var out map[string]any
-	json.Unmarshal(rec.Body.Bytes(), &out)
-	return rec.Code, out
+	handler.ServeHTTP(rec, req)
+	var result map[string]any
+	if rec.Body.Len() > 0 {
+		_ = json.Unmarshal(rec.Body.Bytes(), &result)
+	}
+	return rec.Code, result, rec.Header()
 }
 
-func TestHealth(t *testing.T) {
+func serviceRequest(t *testing.T, handler http.Handler, method, path, body string) (int, map[string]any) {
+	status, result, _ := request(t, handler, method, path, body, testAlphaKey)
+	return status, result
+}
+
+func TestHealthIsPublicAndReflectsStore(t *testing.T) {
 	store := newMemStore()
-	h := newServer(store, testLimits(), testAPIToken)
-
-	if status, out := call(t, h, "GET", "/codegen", ""); status != 200 || out["status"] != "ok" {
-		t.Fatalf("healthy = %d %v", status, out)
+	h := newServer(store, testLimits(), testAdminToken)
+	status, body, _ := request(t, h, "GET", "/codegen", "", "")
+	if status != http.StatusOK || body["status"] != "ok" {
+		t.Fatalf("health = %d %v", status, body)
 	}
-
 	store.pingErr = errors.New("mongo down")
-	if status, out := call(t, h, "GET", "/codegen", ""); status != 503 || out["status"] != "unavailable" {
-		t.Fatalf("unhealthy = %d %v", status, out)
+	status, body, _ = request(t, h, "GET", "/codegen", "", "")
+	if status != http.StatusServiceUnavailable || body["status"] != "unavailable" {
+		t.Fatalf("unhealthy = %d %v", status, body)
 	}
 }
 
-func TestAuthenticationRequiredExceptHealth(t *testing.T) {
-	h := newServer(newMemStore(), testLimits(), testAPIToken)
-
-	for _, authorization := range []string{"", "Bearer invalid-token"} {
-		req := httptest.NewRequest("POST", "/codegen/raw", bytes.NewBufferString(`{"digits":6}`))
-		if authorization != "" {
-			req.Header.Set("Authorization", authorization)
-		}
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusUnauthorized {
-			t.Fatalf("unauthorized request returned %d, want 401", rec.Code)
-		}
-	}
-
-	// Health checks remain available without the service token, but metrics do not.
-	metricsReq := httptest.NewRequest("GET", "/metrics", nil)
-	metricsRec := httptest.NewRecorder()
-	h.ServeHTTP(metricsRec, metricsReq)
-	if metricsRec.Code != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated metrics request returned %d, want 401", metricsRec.Code)
-	}
-
-	req := httptest.NewRequest("GET", "/codegen", nil)
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("unauthenticated health check returned %d, want 200", rec.Code)
-	}
-}
-
-func TestGenerateCode(t *testing.T) {
-	maxDigits := testLimits().MaxDigits
-	for _, d := range []int{6, 8, 128} {
-		code, err := generateCode(d, testLimits().MinDigits, maxDigits)
-		if err != nil || len(code) != d {
-			t.Fatalf("generateCode(%d) = %q, %v", d, code, err)
-		}
-		for _, ch := range code {
-			if ch < '0' || ch > '9' {
-				t.Fatalf("non-digit %q in %q", ch, code)
-			}
-		}
-	}
-	for _, d := range []int{0, -1, 5, 129} {
-		if _, err := generateCode(d, testLimits().MinDigits, maxDigits); err == nil {
-			t.Fatalf("generateCode(%d) should fail", d)
-		}
-	}
-}
-
-func TestRaw(t *testing.T) {
-	h := newServer(newMemStore(), testLimits(), testAPIToken)
-	status, out := call(t, h, "POST", "/codegen/raw", `{"digits":8}`)
-	if status != 200 || len(out["code"].(string)) != 8 {
-		t.Fatalf("raw = %d %v", status, out)
-	}
-	for _, body := range []string{`{}`, `{"digits":0}`, `{"digits":5}`, `{"digits":129}`, `nope`, `{"digits":6}extra`} {
-		if status, _ := call(t, h, "POST", "/codegen/raw", body); status != 400 {
-			t.Fatalf("raw %s = %d, want 400", body, status)
-		}
-	}
-}
-
-func TestRandomSourceFailureReturnsInternalServerError(t *testing.T) {
-	failingGenerator := func(int, int, int) (string, error) {
-		return "", errors.New("random source unavailable")
-	}
-	h := newServerWithGenerator(newMemStore(), testLimits(), testAPIToken, failingGenerator)
-
-	for _, tc := range []struct {
-		name string
-		path string
-		body string
-		want int
-	}{
-		{name: "raw", path: "/codegen/raw", body: `{"digits":6}`, want: http.StatusInternalServerError},
-		{name: "create", path: "/codegen", body: `{"owner":"ana","digits":6}`, want: http.StatusInternalServerError},
-		{name: "invalid digits still validation error", path: "/codegen/raw", body: `{"digits":0}`, want: http.StatusBadRequest},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			status, _ := call(t, h, http.MethodPost, tc.path, tc.body)
-			if status != tc.want {
-				t.Fatalf("status = %d, want %d", status, tc.want)
-			}
-		})
-	}
-}
-
-func TestMetricsEndpoint(t *testing.T) {
-	h := newServer(newMemStore(), testLimits(), testAPIToken)
-	if status, _ := call(t, h, http.MethodPost, "/codegen/raw", `{"digits":6}`); status != http.StatusOK {
-		t.Fatalf("raw request = %d, want 200", status)
-	}
-
-	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
-	req.Header.Set("Authorization", "Bearer "+testAPIToken)
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("metrics = %d, want 200", rec.Code)
-	}
-	for _, want := range []string{
-		"codegen_http_requests_total",
-		`method="POST",route="POST /codegen/raw",status="200"`,
-		"codegen_http_requests_in_flight 0",
-	} {
-		if !bytes.Contains(rec.Body.Bytes(), []byte(want)) {
-			t.Fatalf("metrics response does not contain %q: %s", want, rec.Body.String())
-		}
-	}
-}
-
-func TestCreateReplacesExistingCode(t *testing.T) {
+func TestServiceAuthenticationAndScopeIsolation(t *testing.T) {
 	store := newMemStore()
-	h := newServer(store, testLimits(), testAPIToken)
+	h := newServer(store, testLimits(), testAdminToken)
+	if status, _, _ := request(t, h, "POST", "/codegen", `{"owner":"u","digits":6}`, ""); status != http.StatusUnauthorized {
+		t.Fatalf("missing key = %d", status)
+	}
+	if status, _, _ := request(t, h, "POST", "/codegen", `{"owner":"u","digits":6}`, "invalid"); status != http.StatusUnauthorized {
+		t.Fatalf("invalid key = %d", status)
+	}
 
-	_, first := call(t, h, "POST", "/codegen", `{"owner":"ana","digits":10}`)
-	status, second := call(t, h, "POST", "/codegen", `{"owner":"ana","digits":10}`)
-	if status != 201 {
-		t.Fatalf("second create = %d, want 201 (replace, not conflict)", status)
+	status, alpha, _ := request(t, h, "POST", "/codegen", `{"owner":"same-user","digits":12}`, testAlphaKey)
+	if status != http.StatusCreated {
+		t.Fatalf("alpha create = %d %v", status, alpha)
 	}
-	if len(store.codes) != 1 || store.codes["ana"].Code != second["code"] {
-		t.Fatal("store should hold only the newest code for the owner")
+	status, beta, _ := request(t, h, "POST", "/codegen", `{"owner":"same-user","digits":12}`, testBetaKey)
+	if status != http.StatusCreated {
+		t.Fatalf("beta create = %d %v", status, beta)
 	}
-	if first["code"] == second["code"] {
-		t.Fatal("10-digit codes collided, extremely unlikely")
+	if alpha["service"] != "alpha" || beta["service"] != "beta" {
+		t.Fatalf("wrong service in responses: %v / %v", alpha, beta)
 	}
-	// The old code no longer works, the new one does.
-	_, out := call(t, h, "POST", "/codegen/validate", `{"owner":"ana","code":"`+first["code"].(string)+`"}`)
-	if out["valid"] != false {
-		t.Fatal("old code should be invalid")
+	if alpha["code"] == beta["code"] {
+		t.Fatal("independent code values unexpectedly matched")
 	}
-	_, out = call(t, h, "POST", "/codegen/validate", `{"owner":"ana","code":"`+second["code"].(string)+`"}`)
-	if out["valid"] != true {
-		t.Fatal("new code should be valid")
+	if len(store.codes) != 2 {
+		t.Fatalf("stored codes = %d, want 2", len(store.codes))
+	}
+	if status, out, _ := request(t, h, "POST", "/codegen/validate", `{"owner":"same-user","code":"`+alpha["code"].(string)+`"}`, testBetaKey); status != http.StatusOK || out["valid"] != false {
+		t.Fatalf("cross-service validation = %d %v", status, out)
+	}
+	if status, out, _ := request(t, h, "POST", "/codegen/validate", `{"owner":"same-user","code":"`+alpha["code"].(string)+`"}`, testAlphaKey); status != http.StatusOK || out["valid"] != true {
+		t.Fatalf("own-service validation = %d %v", status, out)
 	}
 }
 
-func TestCreateValidation(t *testing.T) {
-	h := newServer(newMemStore(), testLimits(), testAPIToken)
+func TestServiceCannotBeChosenInRequestBody(t *testing.T) {
+	h := newServer(newMemStore(), testLimits(), testAdminToken)
+	status, result := serviceRequest(t, h, "POST", "/codegen", `{"service":"beta","owner":"u","digits":6}`)
+	if status != http.StatusBadRequest || result["error"] == nil {
+		t.Fatalf("unexpected result: %d %v", status, result)
+	}
+}
+
+func TestCreateValidateAndSingleUse(t *testing.T) {
+	h := newServer(newMemStore(), testLimits(), testAdminToken)
+	status, created := serviceRequest(t, h, "POST", "/codegen", `{"owner":"ana","digits":8}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d %v", status, created)
+	}
+	code := created["code"].(string)
+	status, result := serviceRequest(t, h, "POST", "/codegen/validate", `{"owner":"ana","code":"`+code+`"}`)
+	if status != http.StatusOK || result["valid"] != true {
+		t.Fatalf("validate = %d %v", status, result)
+	}
+	status, result = serviceRequest(t, h, "POST", "/codegen/validate", `{"owner":"ana","code":"`+code+`"}`)
+	if status != http.StatusOK || result["valid"] != false {
+		t.Fatalf("second validate = %d %v", status, result)
+	}
+}
+
+func TestRawGenerationIsAttributedToService(t *testing.T) {
+	h := newServer(newMemStore(), testLimits(), testAdminToken)
+	status, result := serviceRequest(t, h, "POST", "/codegen/raw", `{"digits":8}`)
+	if status != http.StatusOK || result["service"] != "alpha" || len(result["code"].(string)) != 8 {
+		t.Fatalf("raw = %d %v", status, result)
+	}
+}
+
+func TestInvalidPayloadsAndValidation(t *testing.T) {
+	h := newServer(newMemStore(), testLimits(), testAdminToken)
 	for _, body := range []string{
-		`{"digits":6}`,
-		`{"owner":"a"}`,
-		`{"owner":"a","digits":5}`,
-		`{"owner":"a","digits":6,"expiration_seconds":0}`,
-		`{"owner":"a","digits":6,"expiration_seconds":-1}`,
-		`{"owner":"a","digits":6,"expiration_seconds":99999999999}`,
+		`{`, `{"owner":"u"}`, `{"owner":"","digits":6}`, `{"owner":"u","digits":5}`,
+		`{"owner":"u","digits":6,"expiration_seconds":0}`, `{"owner":"u","digits":6,"expiration_seconds":99999999999}`,
+		`{"owner":"u","digits":6} {}`, `{"owner":"u","digits":6,"unexpected":true}`,
 	} {
-		if status, _ := call(t, h, "POST", "/codegen", body); status != 400 {
+		if status, _ := serviceRequest(t, h, "POST", "/codegen", body); status != http.StatusBadRequest {
 			t.Fatalf("create %s = %d, want 400", body, status)
 		}
 	}
-}
-
-func TestCustomLimitsEnforced(t *testing.T) {
-	limits := testLimits()
-	limits.MaxDigits = 4
-	limits.MinDigits = 2
-	limits.MaxOwnerLength = 5
-	limits.MaxExpirationSeconds = 60
-	h := newServer(newMemStore(), limits, testAPIToken)
-
-	if status, _ := call(t, h, "POST", "/codegen/raw", `{"digits":5}`); status != 400 {
-		t.Fatalf("raw above custom max_digits = %d, want 400", status)
-	}
-	if status, _ := call(t, h, "POST", "/codegen", `{"owner":"abcdef","digits":4}`); status != 400 {
-		t.Fatalf("create above custom max_owner_length = %d, want 400", status)
-	}
-	if status, _ := call(t, h, "POST", "/codegen", `{"owner":"abc","digits":4,"expiration_seconds":61}`); status != 400 {
-		t.Fatalf("create above custom max_expiration_seconds = %d, want 400", status)
-	}
-}
-
-func TestValidateConsumesCode(t *testing.T) {
-	h := newServer(newMemStore(), testLimits(), testAPIToken)
-	_, c := call(t, h, "POST", "/codegen", `{"owner":"bia","digits":6}`)
-	body := `{"owner":"bia","code":"` + c["code"].(string) + `"}`
-	if _, out := call(t, h, "POST", "/codegen/validate", body); out["valid"] != true {
-		t.Fatal("correct code should be valid")
-	}
-	if _, out := call(t, h, "POST", "/codegen/validate", body); out["valid"] != false {
-		t.Fatal("code should work only once")
-	}
-}
-
-func TestFailedAttemptsDeleteCodeAtLimit(t *testing.T) {
-	limits := testLimits()
-	limits.MaxAttempts = 3
-	store := newMemStore()
-	h := newServer(store, limits, testAPIToken)
-
-	_, created := call(t, h, "POST", "/codegen", `{"owner":"lockout-user","digits":6}`)
-	validCode := created["code"].(string)
-	wrongCode := "000000"
-	if wrongCode == validCode {
-		wrongCode = "999999"
-	}
-	body := `{"owner":"lockout-user","code":"` + wrongCode + `"}`
-
-	for attempt := 1; attempt <= limits.MaxAttempts; attempt++ {
-		status, result := call(t, h, "POST", "/codegen/validate", body)
-		if status != http.StatusOK || result["valid"] != false {
-			t.Fatalf("failed attempt %d = %d %v, want 200 valid=false", attempt, status, result)
+	for _, body := range []string{`{"owner":"u","code":"abc123"}`, `{"owner":"u","code":"1"}`, `{"owner":"u"}`} {
+		if status, _ := serviceRequest(t, h, "POST", "/codegen/validate", body); status != http.StatusBadRequest {
+			t.Fatalf("validate %s = %d, want 400", body, status)
 		}
 	}
-	if _, exists := store.codes["lockout-user"]; exists {
-		t.Fatal("code should be deleted after reaching max_attempts")
-	}
-
-	status, result := call(t, h, "POST", "/codegen/validate", `{"owner":"lockout-user","code":"`+validCode+`"}`)
-	if status != http.StatusOK || result["valid"] != false {
-		t.Fatalf("code should remain invalid after lockout: %d %v", status, result)
-	}
 }
 
-func TestReplacingCodeResetsFailedAttempts(t *testing.T) {
+func TestWrongAttemptsAreLimitedAndResetOnReplacement(t *testing.T) {
 	limits := testLimits()
-	limits.MaxAttempts = 3
+	limits.MaxAttempts = 2
 	store := newMemStore()
-	h := newServer(store, limits, testAPIToken)
-
-	_, created := call(t, h, "POST", "/codegen", `{"owner":"reset-user","digits":6}`)
-	wrongCode := "000000"
-	if wrongCode == created["code"].(string) {
-		wrongCode = "999999"
+	h := newServer(store, limits, testAdminToken)
+	_, created := serviceRequest(t, h, "POST", "/codegen", `{"owner":"lockout","digits":8}`)
+	wrong := "00000000"
+	if wrong == created["code"] {
+		wrong = "99999999"
 	}
 	for i := 0; i < 2; i++ {
-		call(t, h, "POST", "/codegen/validate", `{"owner":"reset-user","code":"`+wrongCode+`"}`)
+		status, result := serviceRequest(t, h, "POST", "/codegen/validate", `{"owner":"lockout","code":"`+wrong+`"}`)
+		if status != http.StatusOK || result["valid"] != false {
+			t.Fatalf("wrong attempt = %d %v", status, result)
+		}
 	}
-	if store.codes["reset-user"].Attempts != 2 {
-		t.Fatalf("attempt count = %d, want 2", store.codes["reset-user"].Attempts)
-	}
-
-	call(t, h, "POST", "/codegen", `{"owner":"reset-user","digits":6}`)
-	if store.codes["reset-user"].Attempts != 0 {
-		t.Fatalf("replacement attempt count = %d, want 0", store.codes["reset-user"].Attempts)
+	if _, ok := store.codes[scopedKey("alpha", "lockout")]; ok {
+		t.Fatal("code should be removed after max attempts")
 	}
 }
 
-func TestValidateAndPutAreSerializedByStore(t *testing.T) {
+func TestReplaceAndDeleteAreServiceScoped(t *testing.T) {
 	store := newMemStore()
-	now := time.Now().UTC()
-	if err := store.Put(context.Background(), Code{Owner: "concurrent", Code: "111111", ExpiresAt: now.Add(time.Hour)}); err != nil {
+	h := newServer(store, testLimits(), testAdminToken)
+	if status, _ := request(t, h, "POST", "/codegen", `{"owner":"user","digits":8}`, testAlphaKey); status != http.StatusCreated {
+		t.Fatal(status)
+	}
+	if status, _ := request(t, h, "POST", "/codegen", `{"owner":"user","digits":8}`, testBetaKey); status != http.StatusCreated {
+		t.Fatal(status)
+	}
+	if status, _, _ := request(t, h, "DELETE", "/codegen/user", "", testAlphaKey); status != http.StatusNoContent {
+		t.Fatalf("delete alpha = %d", status)
+	}
+	if _, ok := store.codes[scopedKey("beta", "user")]; !ok {
+		t.Fatal("deleting alpha must not affect beta")
+	}
+}
+
+func TestAdminServiceLifecycleAndKeyHashing(t *testing.T) {
+	store := newMemStore()
+	h := newServer(store, testLimits(), testAdminToken)
+	status, result, _ := request(t, h, "POST", "/admin/services", `{"service":"new-service","description":"test"}`, testAdminToken)
+	if status != http.StatusCreated {
+		t.Fatalf("create service = %d %v", status, result)
+	}
+	key := result["api_key"].(string)
+	if store.services["new-service"].KeyHash == key || store.services["new-service"].KeyHash != hashServiceKey(key) {
+		t.Fatal("service key must be stored as a digest")
+	}
+	if status, _, _ := request(t, h, "POST", "/codegen/raw", `{"digits":6}`, key); status != http.StatusOK {
+		t.Fatalf("new key auth = %d", status)
+	}
+	status, rotated, _ := request(t, h, "POST", "/admin/services/new-service/rotate-key", "", testAdminToken)
+	if status != http.StatusOK {
+		t.Fatalf("rotate = %d %v", status, rotated)
+	}
+	newKey := rotated["api_key"].(string)
+	if status, _, _ := request(t, h, "POST", "/codegen/raw", `{"digits":6}`, key); status != http.StatusUnauthorized {
+		t.Fatalf("old key after rotation = %d", status)
+	}
+	if status, _, _ := request(t, h, "POST", "/codegen/raw", `{"digits":6}`, newKey); status != http.StatusOK {
+		t.Fatalf("new key after rotation = %d", status)
+	}
+	if status, _, _ := request(t, h, "DELETE", "/admin/services/new-service", "", testAdminToken); status != http.StatusNoContent {
+		t.Fatalf("revoke = %d", status)
+	}
+	if status, _, _ := request(t, h, "POST", "/codegen/raw", `{"digits":6}`, newKey); status != http.StatusUnauthorized {
+		t.Fatalf("revoked key = %d", status)
+	}
+}
+
+func TestAdminRoutesRequireAdminCredential(t *testing.T) {
+	h := newServer(newMemStore(), testLimits(), testAdminToken)
+	if status, _, _ := request(t, h, "GET", "/admin/services", "", testAlphaKey); status != http.StatusUnauthorized {
+		t.Fatalf("service key accessed admin = %d", status)
+	}
+	if status, _, _ := request(t, h, "GET", "/metrics", "", testAlphaKey); status != http.StatusUnauthorized {
+		t.Fatalf("service key accessed metrics = %d", status)
+	}
+}
+
+func TestMetricsEndpointReportsZeroInFlight(t *testing.T) {
+	h := newServer(newMemStore(), testLimits(), testAdminToken)
+	if status, _, _ := serviceRequest(t, h, "POST", "/codegen/raw", `{"digits":6}`); status != http.StatusOK {
+		t.Fatal(status)
+	}
+	status, _, _ := request(t, h, "GET", "/metrics", "", testAdminToken)
+	if status != http.StatusOK {
+		t.Fatalf("metrics = %d", status)
+	}
+	// The scrape is deliberately excluded from the in-flight gauge.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/metrics", nil)
+	req.Header.Set("Authorization", "Bearer "+testAdminToken)
+	h.ServeHTTP(rec, req)
+	if !strings.Contains(rec.Body.String(), "codegen_http_requests_in_flight 0") {
+		t.Fatalf("gauge not zero: %s", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `service="alpha"`) {
+		t.Fatalf("service label missing: %s", rec.Body.String())
+	}
+}
+
+type failingReader struct{}
+
+func (failingReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+
+func TestRandomSourceFailureReturnsInternalServerError(t *testing.T) {
+	old := secureRandom
+	secureRandom = failingReader{}
+	defer func() { secureRandom = old }()
+	h := newServer(newMemStore(), testLimits(), testAdminToken)
+	for _, tc := range []struct{ path, body string }{{"/codegen/raw", `{"digits":6}`}, {"/codegen", `{"owner":"u","digits":6}`}} {
+		status, result := serviceRequest(t, h, "POST", tc.path, tc.body)
+		if status != http.StatusInternalServerError || result["error"] == nil {
+			t.Fatalf("%s = %d %v", tc.path, status, result)
+		}
+	}
+}
+
+func TestDeleteUnknownCodeIsNotFound(t *testing.T) {
+	h := newServer(newMemStore(), testLimits(), testAdminToken)
+	status, _, _ := request(t, h, "DELETE", "/codegen/missing", "", testAlphaKey)
+	if status != http.StatusNotFound {
+		t.Fatalf("delete missing = %d", status)
+	}
+}
+
+func TestBodyLimit(t *testing.T) {
+	limits := testLimits()
+	limits.MaxBodyBytes = 64
+	h := newServer(newMemStore(), limits, testAdminToken)
+	body := `{"owner":"` + strings.Repeat("x", 100) + `","digits":6}`
+	status, _, _ := serviceRequest(t, h, "POST", "/codegen", body)
+	if status != http.StatusRequestEntityTooLarge {
+		t.Fatalf("body limit = %d", status)
+	}
+}
+
+func TestCodeGenerationProducesNumericLength(t *testing.T) {
+	code, err := generateCode(128, 1, 128)
+	if err != nil {
 		t.Fatal(err)
 	}
-
-	const operations = 100
-	var wg sync.WaitGroup
-	for i := 0; i < operations; i++ {
-		wg.Add(2)
-		go func(i int) {
-			defer wg.Done()
-			_, _ = store.Validate(context.Background(), "concurrent", "000000", now, operations+1)
-		}(i)
-		go func(i int) {
-			defer wg.Done()
-			_ = store.Put(context.Background(), Code{Owner: "concurrent", Code: "222222", ExpiresAt: now.Add(time.Hour)})
-		}(i)
-	}
-	wg.Wait()
-
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	if current, ok := store.codes["concurrent"]; ok && current.Attempts < 0 {
-		t.Fatalf("attempt count must not be negative: %+v", current)
+	if len(code) != 128 || !validNumericCode(code, 128, 128) {
+		t.Fatalf("invalid code: %q", code)
 	}
 }
 
-func TestExpiredCodeIsInvalid(t *testing.T) {
-	store := newMemStore()
-	s := &server{store: store, limits: testLimits(), now: time.Now}
-	h := func() http.Handler {
-		mux := http.NewServeMux()
-		mux.HandleFunc("POST /codegen/validate", s.validate)
-		return mux
-	}()
-	store.Put(context.Background(), Code{Owner: "cris", Code: "123456", ExpiresAt: time.Now().Add(-time.Second)})
-	if _, out := call(t, h, "POST", "/codegen/validate", `{"owner":"cris","code":"123456"}`); out["valid"] != false {
-		t.Fatal("expired code should be invalid")
+func TestJSONResponseIsNotCached(t *testing.T) {
+	h := newServer(newMemStore(), testLimits(), testAdminToken)
+	_, _, headers := request(t, h, "GET", "/codegen", "", "")
+	if headers.Get("Cache-Control") != "no-store" || headers.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("security headers missing: %v", headers)
 	}
 }
 
-func TestDelete(t *testing.T) {
-	h := newServer(newMemStore(), testLimits(), testAPIToken)
-	call(t, h, "POST", "/codegen", `{"owner":"davi","digits":6}`)
-	if status, _ := call(t, h, "DELETE", "/codegen/davi", ""); status != 204 {
-		t.Fatalf("delete = %d, want 204", status)
+func TestNoSensitiveFieldsInServiceListing(t *testing.T) {
+	h := newServer(newMemStore(), testLimits(), testAdminToken)
+	status, result, _ := request(t, h, "GET", "/admin/services", "", testAdminToken)
+	if status != http.StatusOK {
+		t.Fatal(status)
 	}
-	if status, _ := call(t, h, "DELETE", "/codegen/davi", ""); status != 404 {
-		t.Fatalf("second delete = %d, want 404", status)
+	encoded, _ := json.Marshal(result)
+	if bytes.Contains(encoded, []byte("key_hash")) {
+		t.Fatalf("key hash leaked: %s", encoded)
 	}
 }

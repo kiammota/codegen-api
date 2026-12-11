@@ -23,6 +23,6 @@ assert {
 
 tests {
   test("unknown owner is invalid", function () {
-    expect(res.body).to.eql({ valid: false });
+    expect(res.body).to.eql({ service: "alpha", owner: "bruno-nobody", valid: false });
   });
 }

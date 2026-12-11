@@ -1,12 +1,34 @@
 services:
-  mongodb-tls-init:
+  mongo-tls-init:
     image: alpine:3.22
-    container_name: codegen-mongodb-tls-init
-    entrypoint: ["/bin/sh", "/scripts/init-mongodb-tls.sh"]
-    volumes:
-      - mongodb_tls:/tls
-      - ./scripts/init-mongodb-tls.sh:/scripts/init-mongodb-tls.sh:ro
     restart: "no"
+    entrypoint: ["/bin/sh", "-ec"]
+    command: |
+      if [ ! -s /ca/ca.pem ] || [ ! -s /server/server.pem ]; then
+        apk add --no-cache openssl
+        mkdir -p /ca /server /tmp/certs
+        openssl req -x509 -newkey rsa:3072 -nodes -sha256 -days 3650 \
+          -keyout /tmp/certs/ca.key -out /ca/ca.pem \
+          -subj "/CN=Codegen MongoDB Local CA" \
+          -addext "basicConstraints=critical,CA:TRUE" \
+          -addext "keyUsage=critical,keyCertSign,cRLSign"
+        openssl req -new -newkey rsa:3072 -nodes \
+          -keyout /tmp/certs/server.key -out /tmp/certs/server.csr \
+          -subj "/CN=mongodb"
+        printf '%s\n' \
+          'subjectAltName=DNS:mongodb,DNS:localhost,IP:127.0.0.1' \
+          'basicConstraints=critical,CA:FALSE' \
+          'keyUsage=critical,digitalSignature,keyEncipherment' \
+          'extendedKeyUsage=serverAuth' > /tmp/certs/server.ext
+        openssl x509 -req -in /tmp/certs/server.csr \
+          -CA /ca/ca.pem -CAkey /tmp/certs/ca.key -CAcreateserial \
+          -out /tmp/certs/server.crt -days 825 -sha256 -extfile /tmp/certs/server.ext
+        cat /tmp/certs/server.crt /tmp/certs/server.key > /server/server.pem
+        chmod 0444 /ca/ca.pem /server/server.pem
+      fi
+    volumes:
+      - mongo_tls_ca:/ca
+      - mongo_tls_server:/server
 
   mongodb:
     image: mongo:8.0
@@ -14,38 +36,58 @@ services:
     restart: unless-stopped
     command:
       - mongod
-      - --bind_ip_all
       - --auth
+      - --bind_ip_all
       - --tlsMode
       - requireTLS
       - --tlsCertificateKeyFile
-      - /run/mongodb/tls/mongodb.pem
-      - --tlsCAFile
-      - /run/mongodb/tls/ca.pem
+      - /run/mongodb-tls/server.pem
       - --tlsAllowConnectionsWithoutCertificates
     environment:
-      MONGO_INITDB_ROOT_USERNAME: "${MONGODB_ROOT_USERNAME:?Set MONGODB_ROOT_USERNAME in .env}"
-      MONGO_INITDB_ROOT_PASSWORD: "${MONGODB_ROOT_PASSWORD:?Set MONGODB_ROOT_PASSWORD in .env}"
-      MONGODB_APP_USERNAME: "${MONGODB_APP_USERNAME:?Set MONGODB_APP_USERNAME in .env}"
-      MONGODB_APP_PASSWORD: "${MONGODB_APP_PASSWORD:?Set MONGODB_APP_PASSWORD in .env}"
+      CODEGEN_MONGO_ROOT_USERNAME: ${MONGO_ROOT_USERNAME:?Set MONGO_ROOT_USERNAME in .env}
+      CODEGEN_MONGO_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?Set MONGO_ROOT_PASSWORD in .env}
     volumes:
       - mongodb_data:/data/db
-      - mongodb_tls:/run/mongodb/tls:ro
-      - ./scripts/create-mongodb-app-user.js:/docker-entrypoint-initdb.d/01-create-app-user.js:ro
+      - mongo_tls_server:/run/mongodb-tls:ro
+      - mongo_tls_ca:/run/mongodb-ca:ro
+    depends_on:
+      mongo-tls-init:
+        condition: service_completed_successfully
     healthcheck:
       test:
         - CMD-SHELL
         - >-
-          mongosh --quiet --tls --tlsCAFile /run/mongodb/tls/ca.pem
-          --host mongodb --username "$$MONGO_INITDB_ROOT_USERNAME"
-          --password "$$MONGO_INITDB_ROOT_PASSWORD"
+          mongosh --quiet --tls --tlsCAFile /run/mongodb-ca/ca.pem
+          --host localhost:27017
+          --username "$${CODEGEN_MONGO_ROOT_USERNAME}"
+          --password "$${CODEGEN_MONGO_ROOT_PASSWORD}"
           --authenticationDatabase admin --eval "db.adminCommand('ping').ok"
       interval: 5s
       timeout: 5s
       retries: 30
+
+  mongo-bootstrap:
+    image: mongo:8.0
+    restart: "no"
+    network_mode: "service:mongodb"
+    environment:
+      MONGO_ROOT_USERNAME: ${MONGO_ROOT_USERNAME:?Set MONGO_ROOT_USERNAME in .env}
+      MONGO_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?Set MONGO_ROOT_PASSWORD in .env}
+      CODEGEN_MONGO_USER: ${CODEGEN_MONGO_USER:?Set CODEGEN_MONGO_USER in .env}
+      CODEGEN_MONGO_PASSWORD: ${CODEGEN_MONGO_PASSWORD:?Set CODEGEN_MONGO_PASSWORD in .env}
+    volumes:
+      - mongo_tls_ca:/certs:ro
     depends_on:
-      mongodb-tls-init:
-        condition: service_completed_successfully
+      mongodb:
+        condition: service_started
+    entrypoint: ["/bin/sh", "-ec"]
+    command: |
+      until mongosh --quiet --tls --tlsCAFile /certs/ca.pem --host localhost:27017 --eval 'db.adminCommand("ping").ok' >/dev/null 2>&1; do sleep 2; done
+      mongosh --quiet --tls --tlsCAFile /certs/ca.pem --host localhost:27017 \
+        --eval 'try { db.getSiblingDB("admin").createUser({user: process.env.MONGO_ROOT_USERNAME, pwd: process.env.MONGO_ROOT_PASSWORD, roles: [{role: "root", db: "admin"}]}); } catch (e) { if (e.code !== 13 && e.code !== 51003) { throw e; } }'
+      mongosh --quiet --tls --tlsCAFile /certs/ca.pem --host localhost:27017 \
+        --username "$$MONGO_ROOT_USERNAME" --password "$$MONGO_ROOT_PASSWORD" --authenticationDatabase admin \
+        --eval 'try { db.getSiblingDB("codegen-codes").createUser({user: process.env.CODEGEN_MONGO_USER, pwd: process.env.CODEGEN_MONGO_PASSWORD, roles: [{role: "readWrite", db: "codegen-codes"}]}); } catch (e) { if (e.code !== 51003) { throw e; } }'
 
   codegen-api:
     build: .
@@ -55,23 +97,24 @@ services:
     ports:
       - "127.0.0.1:3060:3060"
     environment:
-      CODEGEN_ADDR: ":3060"
-      CODEGEN_API_TOKEN: "${CODEGEN_API_TOKEN:?Set CODEGEN_API_TOKEN in .env}"
-      MONGODB_URI: "mongodb://${MONGODB_APP_USERNAME}:${MONGODB_APP_PASSWORD}@mongodb:27017/codegen-codes?authSource=codegen-codes&tls=true&tlsCAFile=/run/mongodb/tls/ca.pem&serverSelectionTimeoutMS=5000"
+      CODEGEN_ADDR: "${CODEGEN_ADDR:-:3060}"
+      CODEGEN_ADMIN_TOKEN: ${CODEGEN_ADMIN_TOKEN:?Set CODEGEN_ADMIN_TOKEN in .env}
+      MONGODB_URI: "mongodb://${CODEGEN_MONGO_USER:?Set CODEGEN_MONGO_USER in .env}:${CODEGEN_MONGO_PASSWORD:?Set CODEGEN_MONGO_PASSWORD in .env}@mongodb:27017/codegen-codes?authSource=codegen-codes&tls=true&tlsCAFile=/run/mongodb-ca/ca.pem&serverSelectionTimeoutMS=5000"
     volumes:
       - codegen_config:/home/appuser/.config
-      - mongodb_tls:/run/mongodb/tls:ro
+      - mongo_tls_ca:/run/mongodb-ca:ro
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:3060/codegen"]
       interval: 10s
       timeout: 3s
       retries: 5
     depends_on:
-      mongodb:
-        condition: service_healthy
+      mongo-bootstrap:
+        condition: service_completed_successfully
     mem_limit: 256m
 
 volumes:
   mongodb_data:
-  mongodb_tls:
   codegen_config:
+  mongo_tls_ca:
+  mongo_tls_server:

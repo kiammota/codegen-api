@@ -26,6 +26,7 @@ tests {
     expect(res.body.code).to.match(/^[0-9]{8}$/);
   });
   test("nothing else is returned", function () {
-    expect(Object.keys(res.body)).to.eql(["code"]);
+    expect(res.body.service).to.equal("alpha");
+    expect(Object.keys(res.body).sort()).to.eql(["code", "service"]);
   });
 }

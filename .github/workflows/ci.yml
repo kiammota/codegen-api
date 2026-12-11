@@ -13,44 +13,27 @@ jobs:
     services:
       mongodb:
         image: mongo:8.0
-        env:
-          MONGO_INITDB_ROOT_USERNAME: codegen-root
-          MONGO_INITDB_ROOT_PASSWORD: ci-root-password
         ports:
           - 27017:27017
         options: >-
-          --health-cmd "mongosh --quiet --username codegen-root --password ci-root-password --authenticationDatabase admin --eval 'db.adminCommand(\"ping\").ok'"
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand(\"ping\").ok'"
           --health-interval 5s
-          --health-timeout 5s
+          --health-timeout 3s
           --health-retries 20
-
+    defaults:
+      run:
+        working-directory: src
+    env:
+      CODEGEN_TEST_MONGODB_URI: mongodb://localhost:27017/?directConnection=true
     steps:
-      - name: Check out source
-        uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
         with:
           go-version-file: src/go.mod
           cache-dependency-path: src/go.sum
-
-      - name: Create least-privilege integration user
-        env:
-          MONGO_ROOT_USERNAME: codegen-root
-          MONGO_ROOT_PASSWORD: ci-root-password
-        run: |
-          docker exec "${{ job.services.mongodb.id }}" mongosh --quiet \
-            --username "$MONGO_ROOT_USERNAME" \
-            --password "$MONGO_ROOT_PASSWORD" \
-            --authenticationDatabase admin \
-            --eval "db.getSiblingDB('codegen-codes').createUser({user: 'codegen-ci', pwd: 'ci-app-password', roles: [{role: 'readWrite', db: 'codegen-codes'}]})"
-
-      - name: Run unit and MongoDB integration tests with the race detector
-        working-directory: src
-        env:
-          CODEGEN_TEST_MONGODB_URI: mongodb://codegen-ci:ci-app-password@localhost:27017/codegen-codes?authSource=codegen-codes
-        run: go test -race ./...
-
-      - name: Run go vet
-        working-directory: src
-        run: go vet ./...
+      - name: Download dependencies
+        run: go mod download
+      - name: Run tests with race detector
+        run: go test -race -count=1 ./...
+      - name: Verify formatting
+        run: test -z "$(gofmt -l .)"

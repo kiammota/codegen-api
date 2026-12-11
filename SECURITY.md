@@ -2,144 +2,41 @@
 
 ## Supported Versions
 
-Security updates are applied to the current main branch. Users are expected to run the latest released version.
-
-| Version | Supported          |
-|---------|--------------------|
-| main    | :white_check_mark: |
-| < main  | :x:                |
+Security fixes are applied to the current main branch. Run the latest released version.
 
 ## Reporting a Vulnerability
 
-If you discover a security vulnerability in Codegen, please report it privately.
+Report vulnerabilities privately; do not publish exploit details in an issue.
 
-**Do not** open a public issue.
+Email: **kiammota.contato@gmail.com**
+Subject: `Codegen - <short description>`
 
-Send an email to:
+Include the affected version, impact, and reproducible steps. Do not include production secrets or personal data.
 
-**kiammota.contato@gmail.com**
+## Security Model
 
-Use the following subject format:
-
-```text
-Codegen - <short description of the issue>
-```
-
-Example:
-
-```text
-Codegen - Authentication bypass on /codegen/validate
-```
-
-Please include:
-
-- A clear description of the vulnerability
-- Steps to reproduce
-- Potential impact
-- Any suggested mitigations (optional)
-
-We will acknowledge receipt as soon as possible and work with you to understand and address the issue. Please allow reasonable time for analysis and remediation before any public disclosure.
-
-## Security Features
-
-Codegen includes the following built-in protections:
-
-- **Cryptographically secure code generation**
-  Numeric codes are generated using a cryptographically secure random source.
-
-- **Bearer-token authentication**
-  All endpoints except the health check require a valid `Authorization: Bearer <token>` header. The token must be at least 32 bytes.
-
-- **Atomic validation state transitions**
-  A single MongoDB document update either marks a matching code as consumed or increments the failed-attempt counter. A generation identifier prevents cleanup from deleting a replacement code.
-
-- **Failed-attempt limits**
-  Each stored code tracks failed validation attempts. Once the configured `max_attempts` is reached, the code is removed.
-
-- **Strict input validation**
-  Request bodies, owner length, code length, and expiration values are validated against configured limits. Oversized bodies are rejected (`413`).
-
-- **Expiration handling**
-  Codes carry an expiration timestamp. Validation rejects expired codes. MongoDB TTL indexes provide automatic cleanup of expired documents.
-
-- **Minimal attack surface**
-  The service does not manage users, sessions, or messaging. It only handles temporary numeric codes.
-
-- **MongoDB authentication and TLS**
-  The Docker Compose deployment enables MongoDB authentication, requires TLS, and gives the API a dedicated `readWrite` user limited to its database.
-
-- **Structured observability**
-  JSON request logs and a token-protected Prometheus-compatible `/metrics` endpoint expose request status and latency without using raw owner paths as metric labels.
-
-- **Default network binding**
-  The Docker Compose configuration binds the HTTP port to loopback only (`127.0.0.1`) and does not publish MongoDB's port.
+- **Service-scoped API keys:** every consumer has a separate random `cg_live_` credential. The full key is returned only on creation or rotation; MongoDB stores only its SHA-256 digest.
+- **Administrative credential:** `CODEGEN_ADMIN_TOKEN` is separate from service keys and is required for `/admin/*` and `/metrics`.
+- **Server-derived service identity:** consumers cannot select `service` in code request bodies. The server maps the presented key to an active service and scopes every code operation by `(service, owner)`.
+- **Revocation and rotation:** revocation immediately disables the current key. Rotation replaces the digest and invalidates the previous key.
+- **Atomic validation:** a successful validation consumes a code once. Failed attempts are updated atomically; cleanup is tied to the code generation so a replacement cannot be deleted by an older validation.
+- **Cryptographic generation:** codes and service keys use `crypto/rand`.
+- **MongoDB protection:** Compose enables authentication and mandatory TLS, does not publish the MongoDB port, and gives the API a `readWrite` user restricted to `codegen-codes`.
+- **Input validation:** strict JSON decoding rejects unknown fields; configured body, owner, digits, and expiration limits are enforced.
+- **Expiration:** validation checks `expires_at`; a TTL index provides asynchronous cleanup.
+- **Observability:** JSON logs and Prometheus metrics avoid logging API keys or request bodies.
 
 ## Deployment Recommendations
 
-For production use:
+1. Keep the HTTP API behind a trusted reverse proxy or private network and use HTTPS for consumer traffic.
+2. Generate independent high-entropy values for `CODEGEN_ADMIN_TOKEN`, MongoDB root credentials, and the application MongoDB user.
+3. Store consumer API keys in a secret manager. Never commit `.env` or paste keys into logs or tickets.
+4. Rotate keys after suspected exposure. Create a replacement credential and update the consumer promptly.
+5. Restrict administrative access to operators. Service keys must never be used for `/admin/*` or `/metrics`.
+6. Apply rate limiting at the gateway, particularly to code generation and validation endpoints.
+7. Back up the MongoDB data volume and the deployment secrets/certificate CA. Do not remove persistent volumes during upgrades.
+8. Monitor authentication failures, service-specific traffic, generation errors, and MongoDB health.
 
-1. **Network isolation**
-   Run Codegen on a private network. Do not expose it directly to the public internet.
+## Responsibility Boundaries
 
-2. **TLS termination**
-   Place a reverse proxy or API gateway in front of the service and terminate TLS there.
-
-3. **Strong API token**
-   Generate `CODEGEN_API_TOKEN` with a cryptographically secure source (minimum 32 bytes). Rotate it periodically.
-
-4. **MongoDB security**
-   - Keep authentication enabled and require TLS for client connections
-   - Restrict network access to the database
-   - Use a least-privilege application account, not the administrative account
-   - Back up the database and its private CA material
-
-5. **Rate limiting**
-   Apply rate limiting at the gateway, especially on:
-   - `POST /codegen` (generation)
-   - `POST /codegen/validate` (validation)
-
-6. **Logging and monitoring**
-   Collect JSON logs and scrape the token-protected `/metrics` endpoint. Monitor HTTP status rates, request latency, and authentication failures at the gateway.
-
-7. **Configuration hygiene**
-   Keep `codegen.toml` and environment variables under access control. Avoid committing secrets to version control.
-
-## Out of Scope
-
-Codegen deliberately does **not** provide:
-
-- User or identity management
-- Email / SMS delivery
-- Session or token management beyond the temporary numeric codes
-- Application-level rate limiting (this should be handled by the gateway or client applications)
-- Multi-tenancy isolation beyond the owner identifier
-
-Consuming applications remain responsible for:
-
-- Mapping owners to real resources securely
-- Protecting the API token
-- Implementing higher-level abuse controls
-- Handling delivery of codes to end users
-
-## Responsibility Model
-
-| Component              | Responsibility                                      |
-|------------------------|-----------------------------------------------------|
-| Codegen                | Secure generation, storage, expiration, and validation of temporary codes |
-| MongoDB                | Data persistence and TTL-based cleanup              |
-| Deploying organization | Network security, TLS, token management, rate limiting, monitoring |
-| Consuming applications | Correct use of owners, secure handling of returned codes, higher-level business logic |
-
-## Contact
-
-For security-related questions or vulnerability reports, contact:
-
-**kiammota.contato@gmail.com**
-
-Subject format:
-
-```text
-Codegen - <subject>
-```
-
-Public issues and pull requests should not contain sensitive vulnerability details.
+Codegen manages temporary numeric codes and service-consumer credentials. It does not manage end-user accounts, passwords, sessions, email/SMS delivery, or application authorization policy. Each consumer must map its `owner` values to its own trusted users/resources and protect its service API key.

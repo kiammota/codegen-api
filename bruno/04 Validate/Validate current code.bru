@@ -23,6 +23,6 @@ assert {
 
 tests {
   test("current code is valid", function () {
-    expect(res.body).to.eql({ valid: true });
+    expect(res.body).to.eql({ service: "alpha", owner: "bruno-owner", valid: true });
   });
 }

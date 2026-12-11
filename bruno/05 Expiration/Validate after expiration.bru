@@ -27,6 +27,6 @@ script:pre-request {
 
 tests {
   test("expired code is invalid", function () {
-    expect(res.body).to.eql({ valid: false });
+    expect(res.body).to.eql({ service: "alpha", owner: "bruno-expire", valid: false });
   });
 }

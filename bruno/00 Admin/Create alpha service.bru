@@ -1,0 +1,34 @@
+meta {
+  name: Create alpha service
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{baseUrl}}/admin/services
+  body: json
+  auth: inherit
+}
+
+body:json {
+  {
+    "service": "alpha",
+    "description": "Bruno API collection"
+  }
+}
+
+assert {
+  res.status: eq 201
+}
+
+script:post-response {
+  bru.setVar("serviceApiKey", res.body.api_key);
+}
+
+tests {
+  test("service key is returned once and service is active", function () {
+    expect(res.body.service).to.equal("alpha");
+    expect(res.body.active).to.equal(true);
+    expect(res.body.api_key).to.match(/^cg_live_/);
+  });
+}

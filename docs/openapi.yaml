@@ -1,158 +1,309 @@
 openapi: 3.1.0
 info:
   title: Codegen API
-  version: 2.1.0
+  version: 2.0.0
   description: >-
-    Generates, validates, and revokes temporary numeric codes by owner.
-    Each owner has at most one active code. New codes replace previous ones.
-    Successful validation atomically marks the code as consumed; failed
-    validations increment the per-code attempt limit. Requests are logged as
-    JSON and Prometheus-compatible metrics are exposed at /metrics.
+    Serviço multi-service para geração, armazenamento temporário e validação de códigos
+    numéricos de uso único. O serviço consumidor é determinado pela API key autenticada;
+    owner identifica a entidade dentro desse serviço.
 servers:
   - url: http://localhost:3060
-security:
-  - BearerAuth: []
+security: []
 paths:
   /codegen:
     get:
-      summary: Health check
-      security: []
+      operationId: healthCheck
+      summary: Verifica a disponibilidade da API e do MongoDB
       responses:
         '200':
-          description: Storage is available
+          description: Serviço disponível
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Health' }
         '503':
-          description: Storage is unavailable
+          description: MongoDB indisponível
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
     post:
-      summary: Generate or replace an owner's code
+      operationId: createCode
+      summary: Cria ou substitui o código de um owner no serviço autenticado
+      security:
+        - serviceBearer: []
       requestBody:
         required: true
         content:
           application/json:
-            schema:
-              type: object
-              required: [owner, digits]
-              properties:
-                owner:
-                  type: string
-                  minLength: 1
-                  maxLength: 4096
-                digits:
-                  type: integer
-                  minimum: 6
-                  maximum: 128
-                  description: Must be within the configured min_digits and max_digits limits.
-                expiration_seconds:
-                  type: integer
-                  minimum: 1
-                  maximum: 2592000
-                  default: 300
+            schema: { $ref: '#/components/schemas/CreateCodeRequest' }
       responses:
         '201':
-          description: Code generated
+          description: Código criado
           content:
             application/json:
-              schema:
-                type: object
-                required: [owner, code, expires_at]
-                properties:
-                  owner: { type: string }
-                  code: { type: string, pattern: '^[0-9]+$' }
-                  expires_at: { type: string, format: date-time }
-        '400': { description: Invalid request or configured limit exceeded }
-        '401': { description: Missing or invalid Bearer token }
-        '500': { description: Secure random code generation failed }
-        '503': { description: Storage unavailable }
+              schema: { $ref: '#/components/schemas/CodeCreated' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
   /codegen/raw:
     post:
-      summary: Generate a code without storing it
+      operationId: generateRawCode
+      summary: Gera código sem persistir
+      security:
+        - serviceBearer: []
       requestBody:
         required: true
         content:
           application/json:
-            schema:
-              type: object
-              required: [digits]
-              properties:
-                digits:
-                  type: integer
-                  minimum: 6
-                  maximum: 128
-                  description: Must be within the configured min_digits and max_digits limits.
+            schema: { $ref: '#/components/schemas/RawCodeRequest' }
       responses:
         '200':
-          description: Code generated
+          description: Código gerado
           content:
             application/json:
-              schema:
-                type: object
-                required: [code]
-                properties:
-                  code: { type: string, pattern: '^[0-9]+$' }
-        '400': { description: Invalid request or configured limit exceeded }
-        '401': { description: Missing or invalid Bearer token }
-        '500': { description: Secure random code generation failed }
+              schema: { $ref: '#/components/schemas/RawCodeResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /codegen/validate:
     post:
-      summary: Validate and consume an owner's code
-      description: >-
-        Returns valid=false for an incorrect, expired, unknown, or locked code.
-        Each failed validation for an active code increments its attempt count.
-        The code is deleted when the configured max_attempts limit is reached.
+      operationId: validateCode
+      summary: Valida e consome um código do serviço autenticado
+      security:
+        - serviceBearer: []
       requestBody:
         required: true
         content:
           application/json:
-            schema:
-              type: object
-              required: [owner, code]
-              properties:
-                owner: { type: string, minLength: 1, maxLength: 4096 }
-                code:
-                  type: string
-                  minLength: 6
-                  maxLength: 128
-                  pattern: '^[0-9]+$'
+            schema: { $ref: '#/components/schemas/ValidateCodeRequest' }
       responses:
         '200':
-          description: Validation result
+          description: Resultado da validação; código inválido não gera erro HTTP
           content:
             application/json:
-              schema:
-                type: object
-                required: [valid]
-                properties:
-                  valid: { type: boolean }
-        '400': { description: Invalid request or configured limit exceeded }
-        '401': { description: Missing or invalid Bearer token }
-        '503': { description: Storage unavailable }
-  /metrics:
-    get:
-      summary: Prometheus-compatible request metrics
-      responses:
-        '200':
-          description: Metrics in Prometheus text exposition format
-          content:
-            text/plain:
-              schema:
-                type: string
-        '401': { description: Missing or invalid Bearer token }
+              schema: { $ref: '#/components/schemas/ValidateCodeResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '503': { $ref: '#/components/responses/Unavailable' }
   /codegen/{owner}:
     delete:
-      summary: Revoke an owner's code
+      operationId: deleteCode
+      summary: Remove o código do owner no serviço autenticado
+      security:
+        - serviceBearer: []
       parameters:
         - name: owner
           in: path
           required: true
           schema: { type: string, minLength: 1, maxLength: 4096 }
       responses:
-        '204': { description: Code deleted }
-        '400': { description: Invalid owner }
-        '401': { description: Missing or invalid Bearer token }
-        '404': { description: Owner has no active code }
-        '503': { description: Storage unavailable }
+        '204': { description: Código removido }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { description: Código não encontrado nesse serviço }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /admin/services:
+    get:
+      operationId: listServices
+      summary: Lista os serviços cadastrados sem expor credenciais
+      security:
+        - adminBearer: []
+      responses:
+        '200':
+          description: Serviços cadastrados
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [services]
+                properties:
+                  services:
+                    type: array
+                    items: { $ref: '#/components/schemas/Service' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    post:
+      operationId: createService
+      summary: Cadastra um serviço e emite sua API key
+      security:
+        - adminBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateServiceRequest' }
+      responses:
+        '201':
+          description: Serviço criado; api_key só é exibida nesta resposta
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CreatedService' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { description: Nome de serviço já existe }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /admin/services/{service}/rotate-key:
+    post:
+      operationId: rotateServiceKey
+      summary: Rotaciona a API key do serviço e invalida a anterior
+      security:
+        - adminBearer: []
+      parameters:
+        - name: service
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$|^[a-z0-9]$' }
+      responses:
+        '200':
+          description: Nova credencial emitida
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [service, api_key]
+                properties:
+                  service: { type: string }
+                  api_key: { type: string, description: Exibida uma única vez }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { description: Serviço não encontrado }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /admin/services/{service}:
+    delete:
+      operationId: revokeService
+      summary: Revoga a API key do serviço
+      security:
+        - adminBearer: []
+      parameters:
+        - name: service
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '204': { description: Credencial revogada }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { description: Serviço não encontrado }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /metrics:
+    get:
+      operationId: metrics
+      summary: Exporta métricas Prometheus
+      security:
+        - adminBearer: []
+      responses:
+        '200':
+          description: Métricas Prometheus
+          content:
+            text/plain:
+              schema: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
 components:
   securitySchemes:
-    BearerAuth:
+    serviceBearer:
       type: http
       scheme: bearer
-      bearerFormat: opaque token
+      bearerFormat: cg_live service API key
+      description: Credencial emitida para um único serviço consumidor.
+    adminBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: CODEGEN_ADMIN_TOKEN
+      description: Credencial administrativa separada das API keys de serviço.
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+    Health:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, enum: [ok, unavailable] }
+    RawCodeRequest:
+      type: object
+      additionalProperties: false
+      required: [digits]
+      properties:
+        digits: { type: integer, minimum: 6, maximum: 128 }
+    RawCodeResponse:
+      type: object
+      required: [service, code]
+      properties:
+        service: { type: string }
+        code: { type: string, pattern: '^[0-9]+$' }
+    CreateCodeRequest:
+      type: object
+      additionalProperties: false
+      required: [owner, digits]
+      properties:
+        owner: { type: string, minLength: 1, maxLength: 4096 }
+        digits: { type: integer, minimum: 6, maximum: 128 }
+        expiration_seconds: { type: integer, minimum: 1, maximum: 2592000, default: 300 }
+    CodeCreated:
+      type: object
+      required: [service, owner, code, expires_at]
+      properties:
+        service: { type: string }
+        owner: { type: string }
+        code: { type: string }
+        expires_at: { type: string, format: date-time }
+    ValidateCodeRequest:
+      type: object
+      additionalProperties: false
+      required: [owner, code]
+      properties:
+        owner: { type: string, minLength: 1, maxLength: 4096 }
+        code: { type: string, pattern: '^[0-9]{6,128}$' }
+    ValidateCodeResponse:
+      type: object
+      required: [service, owner, valid]
+      properties:
+        service: { type: string }
+        owner: { type: string }
+        valid: { type: boolean }
+    CreateServiceRequest:
+      type: object
+      additionalProperties: false
+      required: [service]
+      properties:
+        service: { type: string, minLength: 1, maxLength: 64, pattern: '^[a-z0-9][a-z0-9-]*[a-z0-9]$|^[a-z0-9]$' }
+        description: { type: string, maxLength: 256 }
+    Service:
+      type: object
+      required: [service, active, created_at, updated_at]
+      properties:
+        service: { type: string }
+        description: { type: string }
+        active: { type: boolean }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    CreatedService:
+      allOf:
+        - { $ref: '#/components/schemas/Service' }
+        - type: object
+          required: [api_key]
+          properties:
+            api_key: { type: string, description: Exibida apenas na criação ou rotação }
+  responses:
+    BadRequest:
+      description: Requisição inválida
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Unauthorized:
+      description: Credencial ausente, inválida ou revogada
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    InternalError:
+      description: Falha interna
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Unavailable:
+      description: Armazenamento indisponível
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }

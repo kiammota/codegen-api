@@ -28,6 +28,7 @@ script:post-response {
 
 tests {
   test("returns owner, 6-digit code and expires_at", function () {
+    expect(res.body.service).to.equal("alpha");
     expect(res.body.owner).to.equal("bruno-owner");
     expect(res.body.code).to.match(/^[0-9]{6}$/);
     expect(res.body.expires_at).to.be.a("string");

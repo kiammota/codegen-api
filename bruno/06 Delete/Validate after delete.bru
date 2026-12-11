@@ -23,6 +23,6 @@ assert {
 
 tests {
   test("deleted code is invalid", function () {
-    expect(res.body).to.eql({ valid: false });
+    expect(res.body).to.eql({ service: "alpha", owner: "bruno-delete", valid: false });
   });
 }

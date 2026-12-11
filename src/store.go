@@ -10,66 +10,152 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
-// Code is what we persist: one document per owner. The owner is the _id,
-// so MongoDB itself guarantees "one code per owner".
+// Code belongs to exactly one service and one owner inside that service.
 type Code struct {
-	Owner      string        `bson:"_id"`
-	Code       string        `bson:"code"`
-	ExpiresAt  time.Time     `bson:"expires_at"`
-	Attempts   int           `bson:"attempts"`
-	Generation bson.ObjectID `bson:"generation,omitempty"`
-	Consumed   bool          `bson:"consumed,omitempty"`
+	Service    string    `bson:"service" json:"service"`
+	Owner      string    `bson:"owner" json:"owner"`
+	Code       string    `bson:"code" json:"code"`
+	ExpiresAt  time.Time `bson:"expires_at" json:"expires_at"`
+	Attempts   int       `bson:"attempts" json:"attempts"`
+	Generation string    `bson:"generation" json:"-"`
+	Consumed   bool      `bson:"consumed" json:"-"`
 }
 
-// Store is the only thing the handlers know about storage.
+// Service stores only a SHA-256 digest of the consumer's API key.
+type Service struct {
+	Name        string    `bson:"_id" json:"service"`
+	Description string    `bson:"description,omitempty" json:"description,omitempty"`
+	KeyHash     string    `bson:"key_hash" json:"-"`
+	Active      bool      `bson:"active" json:"active"`
+	CreatedAt   time.Time `bson:"created_at" json:"created_at"`
+	UpdatedAt   time.Time `bson:"updated_at" json:"updated_at"`
+}
+
 type Store interface {
-	// Ping verifies that the backing storage is reachable.
-	Ping(ctx context.Context) error
-	// Put saves a fresh generation of the code for its owner, replacing any previous one.
-	Put(ctx context.Context, c Code) error
-	// Validate atomically consumes a matching code or records a failed attempt
-	// against the same document generation. It reports whether the code matched.
-	Validate(ctx context.Context, owner, code string, now time.Time, maxAttempts int) (bool, error)
-	// Delete removes the owner's code. It reports whether one existed.
-	Delete(ctx context.Context, owner string) (bool, error)
+	Ping(context.Context) error
+	AuthenticateService(context.Context, string) (string, bool, error)
+	CreateService(context.Context, Service) error
+	ListServices(context.Context) ([]Service, error)
+	RotateServiceKey(context.Context, string, string, time.Time) (bool, error)
+	RevokeService(context.Context, string, time.Time) (bool, error)
+	Put(context.Context, Code) error
+	Validate(context.Context, string, string, string, time.Time, int) (bool, error)
+	Delete(context.Context, string, string) (bool, error)
 }
 
-type mongoStore struct{ col *mongo.Collection }
+type mongoStore struct {
+	codes    *mongo.Collection
+	services *mongo.Collection
+}
 
-func newMongoStore(ctx context.Context, col *mongo.Collection) (*mongoStore, error) {
-	if err := col.Database().Client().Ping(ctx, nil); err != nil {
+func newMongoStore(ctx context.Context, db *mongo.Database) (*mongoStore, error) {
+	if err := db.Client().Ping(ctx, nil); err != nil {
 		return nil, err
 	}
-	// TTL index: MongoDB removes documents once expires_at has passed.
-	// Its background job runs about once a minute, so Validate also checks expiry.
-	_, err := col.Indexes().CreateOne(ctx, mongo.IndexModel{
-		Keys:    bson.D{{Key: "expires_at", Value: 1}},
-		Options: options.Index().SetExpireAfterSeconds(0),
+	codes := db.Collection("codes")
+	services := db.Collection("services")
+
+	// Preserve pre-multiservice records and assign them to the reserved legacy service.
+	_, err := codes.UpdateMany(ctx, bson.D{{Key: "service", Value: bson.D{{Key: "$exists", Value: false}}}}, mongo.Pipeline{
+		{{Key: "$set", Value: bson.D{
+			{Key: "service", Value: "legacy"},
+			{Key: "owner", Value: bson.D{{Key: "$toString", Value: "$_id"}}},
+			{Key: "generation", Value: bson.D{{Key: "$concat", Value: bson.A{"legacy:", bson.D{{Key: "$toString", Value: "$_id"}}}}}},
+			{Key: "attempts", Value: bson.D{{Key: "$ifNull", Value: bson.A{"$attempts", 0}}}},
+			{Key: "consumed", Value: false},
+		}}},
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &mongoStore{col: col}, nil
+
+	_, err = codes.Indexes().CreateMany(ctx, []mongo.IndexModel{
+		{Keys: bson.D{{Key: "service", Value: 1}, {Key: "owner", Value: 1}}, Options: options.Index().SetUnique(true).SetName("service_owner_unique")},
+		{Keys: bson.D{{Key: "expires_at", Value: 1}}, Options: options.Index().SetExpireAfterSeconds(0)},
+	})
+	if err != nil {
+		return nil, err
+	}
+	_, err = services.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys:    bson.D{{Key: "key_hash", Value: 1}},
+		Options: options.Index().SetUnique(true).SetName("service_key_hash_unique"),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &mongoStore{codes: codes, services: services}, nil
 }
 
 func (s *mongoStore) Ping(ctx context.Context) error {
-	return s.col.Database().Client().Ping(ctx, nil)
+	return s.codes.Database().Client().Ping(ctx, nil)
 }
 
-func (s *mongoStore) Put(ctx context.Context, c Code) error {
-	// A unique generation lets post-update cleanup distinguish this document
-	// from a replacement written concurrently for the same owner.
-	c.Generation = bson.NewObjectID()
-	c.Attempts = 0
-	c.Consumed = false
-	_, err := s.col.ReplaceOne(ctx, bson.D{{Key: "_id", Value: c.Owner}}, c,
-		options.Replace().SetUpsert(true))
+func (s *mongoStore) AuthenticateService(ctx context.Context, keyHash string) (string, bool, error) {
+	var item struct {
+		Name string `bson:"_id"`
+	}
+	err := s.services.FindOne(ctx, bson.D{{Key: "key_hash", Value: keyHash}, {Key: "active", Value: true}}, options.FindOne().SetProjection(bson.D{{Key: "_id", Value: 1}})).Decode(&item)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return item.Name, true, nil
+}
+
+func (s *mongoStore) CreateService(ctx context.Context, item Service) error {
+	_, err := s.services.InsertOne(ctx, item)
 	return err
 }
 
-func (s *mongoStore) Validate(ctx context.Context, owner, code string, now time.Time, maxAttempts int) (bool, error) {
+func (s *mongoStore) ListServices(ctx context.Context) ([]Service, error) {
+	cur, err := s.services.Find(ctx, bson.D{}, options.Find().SetSort(bson.D{{Key: "_id", Value: 1}}))
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(ctx)
+	items := make([]Service, 0)
+	if err := cur.All(ctx, &items); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+func (s *mongoStore) RotateServiceKey(ctx context.Context, name, keyHash string, now time.Time) (bool, error) {
+	res, err := s.services.UpdateOne(ctx, bson.D{{Key: "_id", Value: name}}, bson.D{{Key: "$set", Value: bson.D{{Key: "key_hash", Value: keyHash}, {Key: "active", Value: true}, {Key: "updated_at", Value: now}}}})
+	if err != nil {
+		return false, err
+	}
+	return res.MatchedCount > 0, nil
+}
+
+func (s *mongoStore) RevokeService(ctx context.Context, name string, now time.Time) (bool, error) {
+	res, err := s.services.UpdateOne(ctx, bson.D{{Key: "_id", Value: name}}, bson.D{{Key: "$set", Value: bson.D{{Key: "active", Value: false}, {Key: "updated_at", Value: now}}}})
+	if err != nil {
+		return false, err
+	}
+	return res.MatchedCount > 0, nil
+}
+
+func (s *mongoStore) Put(ctx context.Context, item Code) error {
+	item.Generation = bson.NewObjectID().Hex()
+	item.Attempts = 0
+	item.Consumed = false
+	_, err := s.codes.ReplaceOne(ctx,
+		bson.D{{Key: "service", Value: item.Service}, {Key: "owner", Value: item.Owner}},
+		item,
+		options.Replace().SetUpsert(true),
+	)
+	return err
+}
+
+// Validate updates the matched record atomically. Cleanup is generation-scoped,
+// so a concurrent Put cannot have its replacement removed by an older validation.
+func (s *mongoStore) Validate(ctx context.Context, service, owner, code string, now time.Time, maxAttempts int) (bool, error) {
 	filter := bson.D{
-		{Key: "_id", Value: owner},
+		{Key: "service", Value: service},
+		{Key: "owner", Value: owner},
 		{Key: "expires_at", Value: bson.D{{Key: "$gt", Value: now}}},
 		{Key: "consumed", Value: bson.D{{Key: "$ne", Value: true}}},
 		{Key: "$or", Value: bson.A{
@@ -77,51 +163,38 @@ func (s *mongoStore) Validate(ctx context.Context, owner, code string, now time.
 			bson.D{{Key: "attempts", Value: bson.D{{Key: "$exists", Value: false}}}},
 		}},
 	}
-
-	matchesCode := bson.D{{Key: "$eq", Value: bson.A{"$code", code}}}
-	currentAttempts := bson.D{{Key: "$ifNull", Value: bson.A{"$attempts", 0}}}
-	nextAttempt := bson.D{{Key: "$add", Value: bson.A{currentAttempts, 1}}}
-	update := mongo.Pipeline{
-		bson.D{{Key: "$set", Value: bson.D{
-			{Key: "attempts", Value: bson.D{{Key: "$cond", Value: bson.A{matchesCode, currentAttempts, nextAttempt}}}},
-			{Key: "consumed", Value: bson.D{{Key: "$cond", Value: bson.A{matchesCode, true, false}}}},
-		}}},
-	}
-
+	update := mongo.Pipeline{{{Key: "$set", Value: bson.D{
+		{Key: "consumed", Value: bson.D{{Key: "$eq", Value: bson.A{"$code", code}}}},
+		{Key: "attempts", Value: bson.D{{Key: "$cond", Value: bson.A{
+			bson.D{{Key: "$eq", Value: bson.A{"$code", code}}},
+			bson.D{{Key: "$ifNull", Value: bson.A{"$attempts", 0}}},
+			bson.D{{Key: "$add", Value: bson.A{bson.D{{Key: "$ifNull", Value: bson.A{"$attempts", 0}}}, 1}}},
+		}}}},
+	}}}}
 	var updated Code
-	err := s.col.FindOneAndUpdate(
-		ctx,
-		filter,
-		update,
-		options.FindOneAndUpdate().SetReturnDocument(options.After),
-	).Decode(&updated)
+	err := s.codes.FindOneAndUpdate(ctx, filter, update, options.FindOneAndUpdate().SetReturnDocument(options.After)).Decode(&updated)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return false, nil
+	}
 	if err != nil {
-		if errors.Is(err, mongo.ErrNoDocuments) {
-			return false, nil
-		}
 		return false, err
 	}
-
-	matched := updated.Consumed
-	if matched || updated.Attempts >= maxAttempts {
-		// Never delete by owner alone: Put may already have replaced the document.
-		// Older documents without a generation are left for the TTL index; every
-		// newly written document receives a generation in Put.
-		if !updated.Generation.IsZero() {
-			_, err = s.col.DeleteOne(ctx, bson.D{
-				{Key: "_id", Value: owner},
-				{Key: "generation", Value: updated.Generation},
-			})
-			if err != nil {
-				return false, err
-			}
+	valid := updated.Consumed
+	if valid || updated.Attempts >= maxAttempts {
+		_, err = s.codes.DeleteOne(ctx, bson.D{
+			{Key: "service", Value: service},
+			{Key: "owner", Value: owner},
+			{Key: "generation", Value: updated.Generation},
+		})
+		if err != nil {
+			return false, err
 		}
 	}
-	return matched, nil
+	return valid, nil
 }
 
-func (s *mongoStore) Delete(ctx context.Context, owner string) (bool, error) {
-	res, err := s.col.DeleteOne(ctx, bson.D{{Key: "_id", Value: owner}})
+func (s *mongoStore) Delete(ctx context.Context, service, owner string) (bool, error) {
+	res, err := s.codes.DeleteOne(ctx, bson.D{{Key: "service", Value: service}, {Key: "owner", Value: owner}})
 	if err != nil {
 		return false, err
 	}

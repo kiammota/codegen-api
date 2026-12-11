@@ -3,11 +3,11 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
@@ -16,7 +16,6 @@ import (
 )
 
 func main() {
-	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	if err := run(); err != nil {
 		slog.Error("application stopped", "error", err)
 		os.Exit(1)
@@ -24,6 +23,7 @@ func main() {
 }
 
 func run() error {
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	cfgPath, err := resolveConfigPath()
 	if err != nil {
 		return err
@@ -33,24 +33,26 @@ func run() error {
 		return err
 	}
 	if created {
-		slog.Info("generated default config", "path", cfgPath)
+		slog.Info("generated default configuration", "path", cfgPath)
 	} else {
-		slog.Info("loaded config", "path", cfgPath)
+		slog.Info("loaded configuration", "path", cfgPath)
 	}
 
 	addr := env("CODEGEN_ADDR", ":3060")
-	uri := env("MONGODB_URI", "mongodb://localhost:27017")
-	apiToken := env("CODEGEN_API_TOKEN", "")
-	if len(apiToken) < 32 || strings.TrimSpace(apiToken) != apiToken {
-		return errors.New("CODEGEN_API_TOKEN must be set to at least 32 characters with no surrounding whitespace")
+	uri := os.Getenv("MONGODB_URI")
+	if uri == "" {
+		return errors.New("MONGODB_URI must be configured (use an authenticated MongoDB connection; TLS is required in production)")
+	}
+	adminToken := os.Getenv("CODEGEN_ADMIN_TOKEN")
+	if len(adminToken) < 32 {
+		return errors.New("CODEGEN_ADMIN_TOKEN must be set to at least 32 characters")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-
-	client, err := mongo.Connect(options.Client().ApplyURI(uri))
+	client, err := mongo.Connect(options.Client().ApplyURI(uri).SetServerSelectionTimeout(8 * time.Second))
 	if err != nil {
-		return err
+		return fmt.Errorf("connect to MongoDB: %w", err)
 	}
 	defer func() {
 		disCtx, disCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -60,14 +62,13 @@ func run() error {
 		}
 	}()
 
-	store, err := newMongoStore(ctx, client.Database("codegen-codes").Collection("codes"))
+	store, err := newMongoStore(ctx, client.Database("codegen-codes"))
 	if err != nil {
-		return err
+		return fmt.Errorf("initialize MongoDB store: %w", err)
 	}
-
-	srv := &http.Server{
+	server := &http.Server{
 		Addr:              addr,
-		Handler:           newServer(store, cfg.Limits, apiToken),
+		Handler:           newServer(store, cfg.Limits, adminToken),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,
@@ -77,20 +78,19 @@ func run() error {
 
 	stop, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
-
 	shutdownDone := make(chan struct{})
 	go func() {
 		defer close(shutdownDone)
 		<-stop.Done()
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer shutdownCancel()
-		if err := srv.Shutdown(shutdownCtx); err != nil {
+		if err := server.Shutdown(shutdownCtx); err != nil {
 			slog.Error("HTTP shutdown failed", "error", err)
 		}
 	}()
 
 	slog.Info("HTTP server listening", "address", addr)
-	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+	if err := server.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	<-shutdownDone
@@ -98,8 +98,8 @@ func run() error {
 }
 
 func env(key, fallback string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
+	if value := os.Getenv(key); value != "" {
+		return value
 	}
 	return fallback
 }

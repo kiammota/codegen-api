@@ -1,0 +1,161 @@
+package main
+
+import (
+	"fmt"
+	"log/slog"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type metricKey struct {
+	method  string
+	route   string
+	service string
+	status  int
+}
+
+type requestMetrics struct {
+	mu        sync.Mutex
+	requests  map[metricKey]uint64
+	durations map[metricKey]float64
+	inFlight  atomic.Int64
+}
+
+func newRequestMetrics() *requestMetrics {
+	return &requestMetrics{requests: make(map[metricKey]uint64), durations: make(map[metricKey]float64)}
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(status int) {
+	if r.status != 0 {
+		return
+	}
+	r.status = status
+	r.ResponseWriter.WriteHeader(status)
+}
+
+func (r *statusRecorder) Write(p []byte) (int, error) {
+	if r.status == 0 {
+		r.WriteHeader(http.StatusOK)
+	}
+	return r.ResponseWriter.Write(p)
+}
+
+func routeLabel(r *http.Request) string {
+	if r.Pattern != "" {
+		return r.Pattern
+	}
+	path := r.URL.Path
+	switch {
+	case path == "/codegen":
+		return "GET /codegen"
+	case path == "/codegen/raw":
+		return "POST /codegen/raw"
+	case path == "/codegen/validate":
+		return "POST /codegen/validate"
+	case strings.HasPrefix(path, "/codegen/"):
+		return "DELETE /codegen/{owner}"
+	case path == "/admin/services":
+		return r.Method + " /admin/services"
+	case strings.Contains(path, "/rotate-key"):
+		return "POST /admin/services/{service}/rotate-key"
+	case strings.HasPrefix(path, "/admin/services/"):
+		return "DELETE /admin/services/{service}"
+	case path == "/metrics":
+		return "GET /metrics"
+	default:
+		return "unmatched"
+	}
+}
+
+func withObservability(next http.Handler, metrics *requestMetrics) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "no-store")
+		isScrape := r.Method == http.MethodGet && r.URL.Path == "/metrics"
+		if !isScrape {
+			metrics.inFlight.Add(1)
+			defer metrics.inFlight.Add(-1)
+		}
+		rec := &statusRecorder{ResponseWriter: w}
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				slog.Error("http panic recovered", "panic", fmt.Sprint(recovered), "method", r.Method, "route", routeLabel(r))
+				if rec.status == 0 {
+					writeError(rec, http.StatusInternalServerError, "internal server error")
+				}
+			}
+			status := rec.status
+			if status == 0 {
+				status = http.StatusOK
+			}
+			route := routeLabel(r)
+			service := serviceFromContext(r.Context())
+			if service == "" {
+				service = r.Header.Get("X-Codegen-Internal-Service")
+			}
+			if service == "" {
+				service = "unknown"
+			}
+			duration := time.Since(start)
+			if !isScrape {
+				key := metricKey{method: r.Method, route: route, service: service, status: status}
+				metrics.mu.Lock()
+				metrics.requests[key]++
+				metrics.durations[key] += duration.Seconds()
+				metrics.mu.Unlock()
+			}
+			slog.Info("http request", "method", r.Method, "route", route, "service", service, "status", status, "duration_ms", float64(duration.Microseconds())/1000)
+		}()
+		next.ServeHTTP(rec, r)
+	})
+}
+
+func (m *requestMetrics) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	m.mu.Lock()
+	keys := make([]metricKey, 0, len(m.requests))
+	for key := range m.requests {
+		keys = append(keys, key)
+	}
+	m.mu.Unlock()
+	sort.Slice(keys, func(i, j int) bool {
+		a, b := keys[i], keys[j]
+		if a.route != b.route {
+			return a.route < b.route
+		}
+		if a.service != b.service {
+			return a.service < b.service
+		}
+		if a.method != b.method {
+			return a.method < b.method
+		}
+		return a.status < b.status
+	})
+	_, _ = fmt.Fprintln(w, "# HELP codegen_http_requests_total Total HTTP requests handled.")
+	_, _ = fmt.Fprintln(w, "# TYPE codegen_http_requests_total counter")
+	_, _ = fmt.Fprintln(w, "# HELP codegen_http_request_duration_seconds_sum Cumulative HTTP request duration in seconds.")
+	_, _ = fmt.Fprintln(w, "# TYPE codegen_http_request_duration_seconds_sum counter")
+	_, _ = fmt.Fprintln(w, "# HELP codegen_http_request_duration_seconds_count Number of HTTP requests measured.")
+	_, _ = fmt.Fprintln(w, "# TYPE codegen_http_request_duration_seconds_count counter")
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, key := range keys {
+		labels := fmt.Sprintf(`method=%s,route=%s,service=%s,status=%s`, strconv.Quote(key.method), strconv.Quote(key.route), strconv.Quote(key.service), strconv.Quote(strconv.Itoa(key.status)))
+		_, _ = fmt.Fprintf(w, "codegen_http_requests_total{%s} %d\n", labels, m.requests[key])
+		_, _ = fmt.Fprintf(w, "codegen_http_request_duration_seconds_sum{method=%s,route=%s,service=%s} %s\n", strconv.Quote(key.method), strconv.Quote(key.route), strconv.Quote(key.service), strconv.FormatFloat(m.durations[key], 'f', 6, 64))
+		_, _ = fmt.Fprintf(w, "codegen_http_request_duration_seconds_count{method=%s,route=%s,service=%s} %d\n", strconv.Quote(key.method), strconv.Quote(key.route), strconv.Quote(key.service), m.requests[key])
+	}
+	_, _ = fmt.Fprintf(w, "# HELP codegen_http_requests_in_flight Number of non-scrape requests currently being handled.\n# TYPE codegen_http_requests_in_flight gauge\ncodegen_http_requests_in_flight %d\n", m.inFlight.Load())
+}
