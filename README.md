@@ -354,7 +354,3 @@ Built-in protections:
 - Protect service-to-service communication
 - Configure MongoDB authentication and TLS
 - Enforce additional rate limiting at the gateway (especially on generation and validation endpoints)
-
----
-
-**Codegen API** — A small, independent building block for temporary numeric code management.
