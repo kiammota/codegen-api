@@ -47,10 +47,12 @@ func (m *requestMetrics) begin() {
 	m.mu.Unlock()
 }
 
-func (m *requestMetrics) observe(method, route string, status int, duration time.Duration) {
+func (m *requestMetrics) observe(method, route string, status int, duration time.Duration, trackInFlight bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.inFlight--
+	if trackInFlight {
+		m.inFlight--
+	}
 	key := requestMetricKey{method: method, route: route, status: status}
 	metric := m.requests[key]
 	metric.count++
@@ -123,7 +125,7 @@ func (m *requestMetrics) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprintf(w, "codegen_http_request_duration_seconds_count{%s} %d\n", labels, metric.count)
 	}
 
-	fmt.Fprintln(w, "# HELP codegen_http_requests_in_flight Number of requests currently being handled.")
+	fmt.Fprintln(w, "# HELP codegen_http_requests_in_flight Number of application requests currently being handled; metrics scrapes are excluded.")
 	fmt.Fprintln(w, "# TYPE codegen_http_requests_in_flight gauge")
 	fmt.Fprintf(w, "codegen_http_requests_in_flight %d\n", inFlight)
 }

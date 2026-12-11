@@ -107,7 +107,13 @@ func withMiddleware(next http.Handler, logger *slog.Logger, metrics *requestMetr
 		w.Header().Set("Cache-Control", "no-store")
 
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
-		metrics.begin()
+		// A scrape must not report itself as an in-flight application request.
+		// Otherwise every GET /metrics response would necessarily expose a gauge
+		// value of at least one.
+		trackInFlight := !(r.Method == http.MethodGet && r.URL.Path == "/metrics")
+		if trackInFlight {
+			metrics.begin()
+		}
 		defer func() {
 			if recovered := recover(); recovered != nil {
 				logger.Error("http handler panic", "error", recovered, "stack", string(debug.Stack()))
@@ -117,7 +123,7 @@ func withMiddleware(next http.Handler, logger *slog.Logger, metrics *requestMetr
 			}
 			duration := time.Since(start)
 			route := routeLabel(r)
-			metrics.observe(r.Method, route, rec.status, duration)
+			metrics.observe(r.Method, route, rec.status, duration, trackInFlight)
 			logger.Info("http request",
 				"method", r.Method,
 				"route", route,
