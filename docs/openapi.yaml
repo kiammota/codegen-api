@@ -1,19 +1,28 @@
 openapi: 3.1.0
 info:
   title: Codegen API
-  version: 2.0.0
-  description: Gera, valida e revoga códigos numéricos temporários por owner. Um owner tem no máximo um código; gerar outro substitui o anterior.
+  version: 2.1.0
+  description: >-
+    Generates, validates, and revokes temporary numeric codes by owner.
+    Each owner has at most one active code. New codes replace previous ones.
+    Successful validation consumes the code; failed validations count toward
+    the configured per-code attempt limit.
 servers:
   - url: http://localhost:3060
+security:
+  - BearerAuth: []
 paths:
   /codegen:
     get:
       summary: Health check
+      security: []
       responses:
         '200':
-          description: OK
+          description: Storage is available
+        '503':
+          description: Storage is unavailable
     post:
-      summary: Gera (ou substitui) o código de um owner
+      summary: Generate or replace an owner's code
       requestBody:
         required: true
         content:
@@ -22,25 +31,38 @@ paths:
               type: object
               required: [owner, digits]
               properties:
-                owner: { type: string, minLength: 1, maxLength: 4096 }
-                digits: { type: integer, minimum: 1, maximum: 128 }
-                expiration_seconds: { type: integer, minimum: 1, maximum: 2592000, default: 300 }
+                owner:
+                  type: string
+                  minLength: 1
+                  maxLength: 4096
+                digits:
+                  type: integer
+                  minimum: 6
+                  maximum: 128
+                  description: Must be within the configured min_digits and max_digits limits.
+                expiration_seconds:
+                  type: integer
+                  minimum: 1
+                  maximum: 2592000
+                  default: 300
       responses:
         '201':
-          description: Código gerado
+          description: Code generated
           content:
             application/json:
               schema:
                 type: object
+                required: [owner, code, expires_at]
                 properties:
                   owner: { type: string }
-                  code: { type: string }
+                  code: { type: string, pattern: '^[0-9]+$' }
                   expires_at: { type: string, format: date-time }
-        '400': { description: Entrada inválida }
-        '503': { description: Armazenamento indisponível }
+        '400': { description: Invalid request or configured limit exceeded }
+        '401': { description: Missing or invalid Bearer token }
+        '503': { description: Storage unavailable }
   /codegen/raw:
     post:
-      summary: Gera um código sem guardar
+      summary: Generate a code without storing it
       requestBody:
         required: true
         content:
@@ -49,20 +71,30 @@ paths:
               type: object
               required: [digits]
               properties:
-                digits: { type: integer, minimum: 1, maximum: 128 }
+                digits:
+                  type: integer
+                  minimum: 6
+                  maximum: 128
+                  description: Must be within the configured min_digits and max_digits limits.
       responses:
         '200':
-          description: Código gerado
+          description: Code generated
           content:
             application/json:
               schema:
                 type: object
+                required: [code]
                 properties:
-                  code: { type: string }
-        '400': { description: Entrada inválida }
+                  code: { type: string, pattern: '^[0-9]+$' }
+        '400': { description: Invalid request or configured limit exceeded }
+        '401': { description: Missing or invalid Bearer token }
   /codegen/validate:
     post:
-      summary: Valida e consome o código de um owner
+      summary: Validate and consume an owner's code
+      description: >-
+        Returns valid=false for an incorrect, expired, unknown, or locked code.
+        Each failed validation for an active code increments its attempt count.
+        The code is deleted when the configured max_attempts limit is reached.
       requestBody:
         required: true
         content:
@@ -71,25 +103,42 @@ paths:
               type: object
               required: [owner, code]
               properties:
-                owner: { type: string }
-                code: { type: string }
+                owner: { type: string, minLength: 1, maxLength: 4096 }
+                code:
+                  type: string
+                  minLength: 6
+                  maxLength: 128
+                  pattern: '^[0-9]+$'
       responses:
         '200':
-          description: Resultado da validação
+          description: Validation result
           content:
             application/json:
               schema:
                 type: object
+                required: [valid]
                 properties:
                   valid: { type: boolean }
-        '400': { description: Entrada inválida }
-        '503': { description: Armazenamento indisponível }
+        '400': { description: Invalid request or configured limit exceeded }
+        '401': { description: Missing or invalid Bearer token }
+        '503': { description: Storage unavailable }
   /codegen/{owner}:
     delete:
-      summary: Revoga o código de um owner
+      summary: Revoke an owner's code
       parameters:
-        - { name: owner, in: path, required: true, schema: { type: string } }
+        - name: owner
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 4096 }
       responses:
-        '204': { description: Removido }
-        '404': { description: Owner sem código }
-        '503': { description: Armazenamento indisponível }
+        '204': { description: Code deleted }
+        '400': { description: Invalid owner }
+        '401': { description: Missing or invalid Bearer token }
+        '404': { description: Owner has no active code }
+        '503': { description: Storage unavailable }
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque token

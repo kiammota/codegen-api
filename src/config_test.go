@@ -26,8 +26,15 @@ func TestLoadOrCreateConfigGeneratesDefault(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read generated file: %v", err)
 	}
-	if !strings.Contains(string(raw), "[limits]") || strings.Contains(string(raw), "port") || strings.Contains(string(raw), "addr") {
+	if !strings.Contains(string(raw), "[limits]") {
 		t.Fatalf("unexpected generated TOML:\n%s", string(raw))
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(stripTOMLComment(line))
+		key, _, ok := strings.Cut(line, "=")
+		if ok && (strings.TrimSpace(key) == "port" || strings.TrimSpace(key) == "addr" || strings.TrimSpace(key) == "address") {
+			t.Fatalf("network binding must not be configured in TOML:\n%s", string(raw))
+		}
 	}
 
 	// Second load should read existing file without recreating.
@@ -50,7 +57,9 @@ func TestParseCustomTOMLAndOverrides(t *testing.T) {
 # Custom limits
 [limits]
 max_digits = 64 # inline comment
+min_digits = 4
 max_owner_length = 2_048
+max_attempts = 3
 default_expiration_seconds = 120
 max_expiration_seconds = 86_400
 `
@@ -66,7 +75,9 @@ max_expiration_seconds = 86_400
 		t.Fatal("expected created = false")
 	}
 	if cfg.Limits.MaxDigits != 64 ||
+		cfg.Limits.MinDigits != 4 ||
 		cfg.Limits.MaxOwnerLength != 2048 ||
+		cfg.Limits.MaxAttempts != 3 ||
 		cfg.Limits.DefaultExpirationSeconds != 120 ||
 		cfg.Limits.MaxExpirationSeconds != 86400 ||
 		cfg.Limits.MaxBodyBytes != defaultConfig().Limits.MaxBodyBytes {
@@ -79,6 +90,9 @@ func TestInvalidTOMLRejected(t *testing.T) {
 		"[server]\nport = 3060\n",
 		"[limits]\nport = 3060\n",
 		"[limits]\nmax_digits = 0\n",
+		"[limits]\nmin_digits = 0\n",
+		"[limits]\nmax_digits = 5\nmin_digits = 6\n",
+		"[limits]\nmax_attempts = 0\n",
 		"[limits]\ndefault_expiration_seconds = 500\nmax_expiration_seconds = 100\n",
 		"[limits]\nmax_digits = abc\n",
 	}

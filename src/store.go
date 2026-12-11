@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -15,6 +16,7 @@ type Code struct {
 	Owner     string    `bson:"_id"`
 	Code      string    `bson:"code"`
 	ExpiresAt time.Time `bson:"expires_at"`
+	Attempts  int       `bson:"attempts"`
 }
 
 // Store is the only thing the handlers know about storage.
@@ -25,7 +27,10 @@ type Store interface {
 	Put(ctx context.Context, c Code) error
 	// Take deletes the owner's code if it matches and has not expired.
 	// It reports whether that happened (atomic, so a code works only once).
-	Take(ctx context.Context, owner, code string, now time.Time) (bool, error)
+	Take(ctx context.Context, owner, code string, now time.Time, maxAttempts int) (bool, error)
+	// RecordFailure increments the active code's failed validation count and
+	// removes it when maxAttempts is reached. Missing/expired codes are ignored.
+	RecordFailure(ctx context.Context, owner string, now time.Time, maxAttempts int) error
 	// Delete removes the owner's code. It reports whether one existed.
 	Delete(ctx context.Context, owner string) (bool, error)
 }
@@ -58,16 +63,62 @@ func (s *mongoStore) Put(ctx context.Context, c Code) error {
 	return err
 }
 
-func (s *mongoStore) Take(ctx context.Context, owner, code string, now time.Time) (bool, error) {
+func (s *mongoStore) Take(ctx context.Context, owner, code string, now time.Time, maxAttempts int) (bool, error) {
 	res, err := s.col.DeleteOne(ctx, bson.D{
 		{Key: "_id", Value: owner},
 		{Key: "code", Value: code},
 		{Key: "expires_at", Value: bson.D{{Key: "$gt", Value: now}}},
+		{Key: "$or", Value: bson.A{
+			bson.D{{Key: "attempts", Value: bson.D{{Key: "$lt", Value: maxAttempts}}}},
+			bson.D{{Key: "attempts", Value: bson.D{{Key: "$exists", Value: false}}}},
+		}},
 	})
 	if err != nil {
 		return false, err
 	}
 	return res.DeletedCount > 0, nil
+}
+
+func (s *mongoStore) RecordFailure(ctx context.Context, owner string, now time.Time, maxAttempts int) error {
+	filter := bson.D{
+		{Key: "_id", Value: owner},
+		{Key: "expires_at", Value: bson.D{{Key: "$gt", Value: now}}},
+		{Key: "$or", Value: bson.A{
+			bson.D{{Key: "attempts", Value: bson.D{{Key: "$lt", Value: maxAttempts}}}},
+			bson.D{{Key: "attempts", Value: bson.D{{Key: "$exists", Value: false}}}},
+		}},
+	}
+
+	var updated Code
+	err := s.col.FindOneAndUpdate(
+		ctx,
+		filter,
+		bson.D{{Key: "$inc", Value: bson.D{{Key: "attempts", Value: 1}}}},
+		options.FindOneAndUpdate().SetReturnDocument(options.After),
+	).Decode(&updated)
+	if err != nil {
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			// Also clean up a code that reached the limit if a previous cleanup
+			// operation failed. The attempts filter protects a replacement code.
+			_, cleanupErr := s.col.DeleteOne(ctx, bson.D{
+				{Key: "_id", Value: owner},
+				{Key: "attempts", Value: bson.D{{Key: "$gte", Value: maxAttempts}}},
+			})
+			return cleanupErr
+		}
+		return err
+	}
+
+	if updated.Attempts >= maxAttempts {
+		// The attempts predicate prevents a concurrent replacement (which resets
+		// Attempts to zero) from being deleted by this cleanup.
+		_, err = s.col.DeleteOne(ctx, bson.D{
+			{Key: "_id", Value: owner},
+			{Key: "attempts", Value: bson.D{{Key: "$gte", Value: maxAttempts}}},
+		})
+		return err
+	}
+	return nil
 }
 
 func (s *mongoStore) Delete(ctx context.Context, owner string) (bool, error) {

@@ -15,7 +15,9 @@ import (
 // Network binding (port/address) is intentionally configured via CODEGEN_ADDR, not TOML.
 type Limits struct {
 	MaxDigits                int
+	MinDigits                int
 	MaxOwnerLength           int
+	MaxAttempts              int
 	DefaultExpirationSeconds int
 	MaxExpirationSeconds     int
 	MaxBodyBytes             int64
@@ -30,7 +32,9 @@ func defaultConfig() Config {
 	return Config{
 		Limits: Limits{
 			MaxDigits:                128,
+			MinDigits:                6,
 			MaxOwnerLength:           4096,
+			MaxAttempts:              5,
 			DefaultExpirationSeconds: 300,
 			MaxExpirationSeconds:     30 * 24 * 3600, // 2592000 (30 days)
 			MaxBodyBytes:             1 << 20,        // 1048576 (1 MiB)
@@ -43,8 +47,14 @@ func (c Config) validate() error {
 	if l.MaxDigits < 1 {
 		return errors.New("limits.max_digits must be >= 1")
 	}
+	if l.MinDigits < 1 || l.MinDigits > l.MaxDigits {
+		return errors.New("limits.min_digits must be between 1 and limits.max_digits")
+	}
 	if l.MaxOwnerLength < 1 {
 		return errors.New("limits.max_owner_length must be >= 1")
+	}
+	if l.MaxAttempts < 1 {
+		return errors.New("limits.max_attempts must be >= 1")
 	}
 	if l.DefaultExpirationSeconds < 1 {
 		return errors.New("limits.default_expiration_seconds must be >= 1")
@@ -139,13 +149,17 @@ func renderConfigTOML(cfg Config) string {
 
 [limits]
 max_digits = %d
+min_digits = %d
 max_owner_length = %d
+max_attempts = %d
 default_expiration_seconds = %d
 max_expiration_seconds = %d
 max_body_bytes = %d
 `,
 		l.MaxDigits,
+		l.MinDigits,
 		l.MaxOwnerLength,
+		l.MaxAttempts,
 		l.DefaultExpirationSeconds,
 		l.MaxExpirationSeconds,
 		l.MaxBodyBytes,
@@ -197,8 +211,12 @@ func parseConfigTOML(data []byte) (Config, error) {
 		switch key {
 		case "max_digits":
 			cfg.Limits.MaxDigits = int(val)
+		case "min_digits":
+			cfg.Limits.MinDigits = int(val)
 		case "max_owner_length":
 			cfg.Limits.MaxOwnerLength = int(val)
+		case "max_attempts":
+			cfg.Limits.MaxAttempts = int(val)
 		case "default_expiration_seconds":
 			cfg.Limits.DefaultExpirationSeconds = int(val)
 		case "max_expiration_seconds":

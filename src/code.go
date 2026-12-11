@@ -9,9 +9,9 @@ import (
 // generateCode returns a random numeric string with exactly `digits` digits
 // (leading zeros allowed). It uses crypto/rand, one digit at a time, so every
 // digit is uniform with no modulo bias.
-func generateCode(digits, maxDigits int) (string, error) {
-	if digits < 1 || digits > maxDigits {
-		return "", fmt.Errorf("digits must be between 1 and %d", maxDigits)
+func generateCode(digits, minDigits, maxDigits int) (string, error) {
+	if digits < minDigits || digits > maxDigits {
+		return "", fmt.Errorf("digits must be between %d and %d", minDigits, maxDigits)
 	}
 	out := make([]byte, digits)
 	ten := big.NewInt(10)

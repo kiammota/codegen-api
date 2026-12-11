@@ -17,9 +17,10 @@ services:
     container_name: codegen-api
     restart: unless-stopped
     ports:
-      - "3060:3060"
+      - "127.0.0.1:3060:3060"
     environment:
       CODEGEN_ADDR: ":3060"
+      CODEGEN_API_TOKEN: "${CODEGEN_API_TOKEN:?Set CODEGEN_API_TOKEN in .env}"
       MONGODB_URI: "mongodb://mongodb:27017/?serverSelectionTimeoutMS=5000"
     volumes:
       - codegen_config:/home/appuser/.config

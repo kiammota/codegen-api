@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -37,6 +38,10 @@ func run() error {
 
 	addr := env("CODEGEN_ADDR", ":3060")
 	uri := env("MONGODB_URI", "mongodb://localhost:27017")
+	apiToken := env("CODEGEN_API_TOKEN", "")
+	if len(apiToken) < 32 || strings.TrimSpace(apiToken) != apiToken {
+		return errors.New("CODEGEN_API_TOKEN must be set to at least 32 characters with no surrounding whitespace")
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -60,7 +65,7 @@ func run() error {
 
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           newServer(store, cfg.Limits),
+		Handler:           newServer(store, cfg.Limits, apiToken),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,

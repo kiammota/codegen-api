@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"runtime/debug"
+	"strings"
 	"time"
 )
 
@@ -18,7 +21,7 @@ type server struct {
 	now    func() time.Time
 }
 
-func newServer(store Store, limits Limits) http.Handler {
+func newServer(store Store, limits Limits, apiToken string) http.Handler {
 	s := &server{store: store, limits: limits, now: time.Now}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /codegen", s.health)
@@ -26,7 +29,32 @@ func newServer(store Store, limits Limits) http.Handler {
 	mux.HandleFunc("POST /codegen/raw", s.raw)
 	mux.HandleFunc("POST /codegen/validate", s.validate)
 	mux.HandleFunc("DELETE /codegen/{owner}", s.remove)
-	return withMiddleware(mux)
+	return withMiddleware(withAuth(mux, apiToken))
+}
+
+func withAuth(next http.Handler, apiToken string) http.Handler {
+	expected := sha256.Sum256([]byte(apiToken))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Keep the health endpoint accessible to container/orchestrator probes.
+		if r.Method == http.MethodGet && r.URL.Path == "/codegen" {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		const bearerPrefix = "Bearer "
+		header := r.Header.Get("Authorization")
+		provided := ""
+		if strings.HasPrefix(header, bearerPrefix) {
+			provided = strings.TrimSpace(strings.TrimPrefix(header, bearerPrefix))
+		}
+		actual := sha256.Sum256([]byte(provided))
+		if subtle.ConstantTimeCompare(expected[:], actual[:]) != 1 {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 type statusRecorder struct {
@@ -80,7 +108,7 @@ func (s *server) raw(w http.ResponseWriter, r *http.Request) {
 	if !s.readJSON(w, r, &req) {
 		return
 	}
-	code, err := generateCode(req.Digits, s.limits.MaxDigits)
+	code, err := generateCode(req.Digits, s.limits.MinDigits, s.limits.MaxDigits)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -113,7 +141,7 @@ func (s *server) create(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	code, err := generateCode(req.Digits, s.limits.MaxDigits)
+	code, err := generateCode(req.Digits, s.limits.MinDigits, s.limits.MaxDigits)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -145,15 +173,23 @@ func (s *server) validate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "owner and code are required")
 		return
 	}
-	if len(req.Owner) > s.limits.MaxOwnerLength || len(req.Code) > s.limits.MaxDigits {
-		writeError(w, http.StatusBadRequest, "owner or code exceeds configured limits")
+	if len(req.Owner) > s.limits.MaxOwnerLength || len(req.Code) < s.limits.MinDigits || len(req.Code) > s.limits.MaxDigits {
+		writeError(w, http.StatusBadRequest, "owner or code is outside configured limits")
 		return
 	}
-	ok, err := s.store.Take(r.Context(), req.Owner, req.Code, s.now().UTC())
+	now := s.now().UTC()
+	ok, err := s.store.Take(r.Context(), req.Owner, req.Code, now, s.limits.MaxAttempts)
 	if err != nil {
 		log.Printf("store take: %v", err)
 		writeError(w, http.StatusServiceUnavailable, "storage unavailable")
 		return
+	}
+	if !ok {
+		if err := s.store.RecordFailure(r.Context(), req.Owner, now, s.limits.MaxAttempts); err != nil {
+			log.Printf("store record validation failure: %v", err)
+			writeError(w, http.StatusServiceUnavailable, "storage unavailable")
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"valid": ok})
 }
