@@ -36,31 +36,24 @@ func (m *memStore) Put(_ context.Context, c Code) error {
 	return nil
 }
 
-func (m *memStore) Take(_ context.Context, owner, code string, now time.Time, maxAttempts int) (bool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	c, ok := m.codes[owner]
-	if !ok || c.Code != code || !c.ExpiresAt.After(now) || c.Attempts >= maxAttempts {
-		return false, nil
-	}
-	delete(m.codes, owner)
-	return true, nil
-}
-
-func (m *memStore) RecordFailure(_ context.Context, owner string, now time.Time, maxAttempts int) error {
+func (m *memStore) Validate(_ context.Context, owner, code string, now time.Time, maxAttempts int) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	c, ok := m.codes[owner]
 	if !ok || !c.ExpiresAt.After(now) || c.Attempts >= maxAttempts {
-		return nil
+		return false, nil
+	}
+	if c.Code == code {
+		delete(m.codes, owner)
+		return true, nil
 	}
 	c.Attempts++
 	if c.Attempts >= maxAttempts {
 		delete(m.codes, owner)
-		return nil
+		return false, nil
 	}
 	m.codes[owner] = c
-	return nil
+	return false, nil
 }
 
 func (m *memStore) Delete(_ context.Context, owner string) (bool, error) {
@@ -115,7 +108,14 @@ func TestAuthenticationRequiredExceptHealth(t *testing.T) {
 		}
 	}
 
-	// Health checks remain available without the service token.
+	// Health checks remain available without the service token, but metrics do not.
+	metricsReq := httptest.NewRequest("GET", "/metrics", nil)
+	metricsRec := httptest.NewRecorder()
+	h.ServeHTTP(metricsRec, metricsReq)
+	if metricsRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated metrics request returned %d, want 401", metricsRec.Code)
+	}
+
 	req := httptest.NewRequest("GET", "/codegen", nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -153,6 +153,55 @@ func TestRaw(t *testing.T) {
 	for _, body := range []string{`{}`, `{"digits":0}`, `{"digits":5}`, `{"digits":129}`, `nope`, `{"digits":6}extra`} {
 		if status, _ := call(t, h, "POST", "/codegen/raw", body); status != 400 {
 			t.Fatalf("raw %s = %d, want 400", body, status)
+		}
+	}
+}
+
+func TestRandomSourceFailureReturnsInternalServerError(t *testing.T) {
+	failingGenerator := func(int, int, int) (string, error) {
+		return "", errors.New("random source unavailable")
+	}
+	h := newServerWithGenerator(newMemStore(), testLimits(), testAPIToken, failingGenerator)
+
+	for _, tc := range []struct {
+		name string
+		path string
+		body string
+		want int
+	}{
+		{name: "raw", path: "/codegen/raw", body: `{"digits":6}`, want: http.StatusInternalServerError},
+		{name: "create", path: "/codegen", body: `{"owner":"ana","digits":6}`, want: http.StatusInternalServerError},
+		{name: "invalid digits still validation error", path: "/codegen/raw", body: `{"digits":0}`, want: http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, _ := call(t, h, http.MethodPost, tc.path, tc.body)
+			if status != tc.want {
+				t.Fatalf("status = %d, want %d", status, tc.want)
+			}
+		})
+	}
+}
+
+func TestMetricsEndpoint(t *testing.T) {
+	h := newServer(newMemStore(), testLimits(), testAPIToken)
+	if status, _ := call(t, h, http.MethodPost, "/codegen/raw", `{"digits":6}`); status != http.StatusOK {
+		t.Fatalf("raw request = %d, want 200", status)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req.Header.Set("Authorization", "Bearer "+testAPIToken)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("metrics = %d, want 200", rec.Code)
+	}
+	for _, want := range []string{
+		"codegen_http_requests_total",
+		`method="POST",route="POST /codegen/raw",status="200"`,
+		"codegen_http_requests_in_flight 0",
+	} {
+		if !bytes.Contains(rec.Body.Bytes(), []byte(want)) {
+			t.Fatalf("metrics response does not contain %q: %s", want, rec.Body.String())
 		}
 	}
 }
@@ -281,6 +330,35 @@ func TestReplacingCodeResetsFailedAttempts(t *testing.T) {
 	call(t, h, "POST", "/codegen", `{"owner":"reset-user","digits":6}`)
 	if store.codes["reset-user"].Attempts != 0 {
 		t.Fatalf("replacement attempt count = %d, want 0", store.codes["reset-user"].Attempts)
+	}
+}
+
+func TestValidateAndPutAreSerializedByStore(t *testing.T) {
+	store := newMemStore()
+	now := time.Now().UTC()
+	if err := store.Put(context.Background(), Code{Owner: "concurrent", Code: "111111", ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+
+	const operations = 100
+	var wg sync.WaitGroup
+	for i := 0; i < operations; i++ {
+		wg.Add(2)
+		go func(i int) {
+			defer wg.Done()
+			_, _ = store.Validate(context.Background(), "concurrent", "000000", now, operations+1)
+		}(i)
+		go func(i int) {
+			defer wg.Done()
+			_ = store.Put(context.Background(), Code{Owner: "concurrent", Code: "222222", ExpiresAt: now.Add(time.Hour)})
+		}(i)
+	}
+	wg.Wait()
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if current, ok := store.codes["concurrent"]; ok && current.Attempts < 0 {
+		t.Fatalf("attempt count must not be negative: %+v", current)
 	}
 }
 

@@ -1,15 +1,51 @@
 services:
+  mongodb-tls-init:
+    image: alpine:3.22
+    container_name: codegen-mongodb-tls-init
+    entrypoint: ["/bin/sh", "/scripts/init-mongodb-tls.sh"]
+    volumes:
+      - mongodb_tls:/tls
+      - ./scripts/init-mongodb-tls.sh:/scripts/init-mongodb-tls.sh:ro
+    restart: "no"
+
   mongodb:
     image: mongo:8.0
     container_name: codegen-mongodb
     restart: unless-stopped
+    command:
+      - mongod
+      - --bind_ip_all
+      - --auth
+      - --tlsMode
+      - requireTLS
+      - --tlsCertificateKeyFile
+      - /run/mongodb/tls/mongodb.pem
+      - --tlsCAFile
+      - /run/mongodb/tls/ca.pem
+      - --tlsAllowConnectionsWithoutCertificates
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: "${MONGODB_ROOT_USERNAME:?Set MONGODB_ROOT_USERNAME in .env}"
+      MONGO_INITDB_ROOT_PASSWORD: "${MONGODB_ROOT_PASSWORD:?Set MONGODB_ROOT_PASSWORD in .env}"
+      MONGODB_APP_USERNAME: "${MONGODB_APP_USERNAME:?Set MONGODB_APP_USERNAME in .env}"
+      MONGODB_APP_PASSWORD: "${MONGODB_APP_PASSWORD:?Set MONGODB_APP_PASSWORD in .env}"
     volumes:
       - mongodb_data:/data/db
+      - mongodb_tls:/run/mongodb/tls:ro
+      - ./scripts/create-mongodb-app-user.js:/docker-entrypoint-initdb.d/01-create-app-user.js:ro
     healthcheck:
-      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      test:
+        - CMD-SHELL
+        - >-
+          mongosh --quiet --tls --tlsCAFile /run/mongodb/tls/ca.pem
+          --host mongodb --username "$$MONGO_INITDB_ROOT_USERNAME"
+          --password "$$MONGO_INITDB_ROOT_PASSWORD"
+          --authenticationDatabase admin --eval "db.adminCommand('ping').ok"
       interval: 5s
-      timeout: 3s
-      retries: 20
+      timeout: 5s
+      retries: 30
+    depends_on:
+      mongodb-tls-init:
+        condition: service_completed_successfully
 
   codegen-api:
     build: .
@@ -21,9 +57,10 @@ services:
     environment:
       CODEGEN_ADDR: ":3060"
       CODEGEN_API_TOKEN: "${CODEGEN_API_TOKEN:?Set CODEGEN_API_TOKEN in .env}"
-      MONGODB_URI: "mongodb://mongodb:27017/?serverSelectionTimeoutMS=5000"
+      MONGODB_URI: "mongodb://${MONGODB_APP_USERNAME}:${MONGODB_APP_PASSWORD}@mongodb:27017/codegen-codes?authSource=codegen-codes&tls=true&tlsCAFile=/run/mongodb/tls/ca.pem&serverSelectionTimeoutMS=5000"
     volumes:
       - codegen_config:/home/appuser/.config
+      - mongodb_tls:/run/mongodb/tls:ro
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:3060/codegen"]
       interval: 10s
@@ -36,4 +73,5 @@ services:
 
 volumes:
   mongodb_data:
+  mongodb_tls:
   codegen_config:

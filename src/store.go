@@ -13,24 +13,23 @@ import (
 // Code is what we persist: one document per owner. The owner is the _id,
 // so MongoDB itself guarantees "one code per owner".
 type Code struct {
-	Owner     string    `bson:"_id"`
-	Code      string    `bson:"code"`
-	ExpiresAt time.Time `bson:"expires_at"`
-	Attempts  int       `bson:"attempts"`
+	Owner      string        `bson:"_id"`
+	Code       string        `bson:"code"`
+	ExpiresAt  time.Time     `bson:"expires_at"`
+	Attempts   int           `bson:"attempts"`
+	Generation bson.ObjectID `bson:"generation,omitempty"`
+	Consumed   bool          `bson:"consumed,omitempty"`
 }
 
 // Store is the only thing the handlers know about storage.
 type Store interface {
 	// Ping verifies that the backing storage is reachable.
 	Ping(ctx context.Context) error
-	// Put saves the code for its owner, replacing any previous one.
+	// Put saves a fresh generation of the code for its owner, replacing any previous one.
 	Put(ctx context.Context, c Code) error
-	// Take deletes the owner's code if it matches and has not expired.
-	// It reports whether that happened (atomic, so a code works only once).
-	Take(ctx context.Context, owner, code string, now time.Time, maxAttempts int) (bool, error)
-	// RecordFailure increments the active code's failed validation count and
-	// removes it when maxAttempts is reached. Missing/expired codes are ignored.
-	RecordFailure(ctx context.Context, owner string, now time.Time, maxAttempts int) error
+	// Validate atomically consumes a matching code or records a failed attempt
+	// against the same document generation. It reports whether the code matched.
+	Validate(ctx context.Context, owner, code string, now time.Time, maxAttempts int) (bool, error)
 	// Delete removes the owner's code. It reports whether one existed.
 	Delete(ctx context.Context, owner string) (bool, error)
 }
@@ -42,7 +41,7 @@ func newMongoStore(ctx context.Context, col *mongo.Collection) (*mongoStore, err
 		return nil, err
 	}
 	// TTL index: MongoDB removes documents once expires_at has passed.
-	// (Its background job runs about once a minute, so Take also checks expiry.)
+	// Its background job runs about once a minute, so Validate also checks expiry.
 	_, err := col.Indexes().CreateOne(ctx, mongo.IndexModel{
 		Keys:    bson.D{{Key: "expires_at", Value: 1}},
 		Options: options.Index().SetExpireAfterSeconds(0),
@@ -58,67 +57,67 @@ func (s *mongoStore) Ping(ctx context.Context) error {
 }
 
 func (s *mongoStore) Put(ctx context.Context, c Code) error {
+	// A unique generation lets post-update cleanup distinguish this document
+	// from a replacement written concurrently for the same owner.
+	c.Generation = bson.NewObjectID()
+	c.Attempts = 0
+	c.Consumed = false
 	_, err := s.col.ReplaceOne(ctx, bson.D{{Key: "_id", Value: c.Owner}}, c,
 		options.Replace().SetUpsert(true))
 	return err
 }
 
-func (s *mongoStore) Take(ctx context.Context, owner, code string, now time.Time, maxAttempts int) (bool, error) {
-	res, err := s.col.DeleteOne(ctx, bson.D{
-		{Key: "_id", Value: owner},
-		{Key: "code", Value: code},
-		{Key: "expires_at", Value: bson.D{{Key: "$gt", Value: now}}},
-		{Key: "$or", Value: bson.A{
-			bson.D{{Key: "attempts", Value: bson.D{{Key: "$lt", Value: maxAttempts}}}},
-			bson.D{{Key: "attempts", Value: bson.D{{Key: "$exists", Value: false}}}},
-		}},
-	})
-	if err != nil {
-		return false, err
-	}
-	return res.DeletedCount > 0, nil
-}
-
-func (s *mongoStore) RecordFailure(ctx context.Context, owner string, now time.Time, maxAttempts int) error {
+func (s *mongoStore) Validate(ctx context.Context, owner, code string, now time.Time, maxAttempts int) (bool, error) {
 	filter := bson.D{
 		{Key: "_id", Value: owner},
 		{Key: "expires_at", Value: bson.D{{Key: "$gt", Value: now}}},
+		{Key: "consumed", Value: bson.D{{Key: "$ne", Value: true}}},
 		{Key: "$or", Value: bson.A{
 			bson.D{{Key: "attempts", Value: bson.D{{Key: "$lt", Value: maxAttempts}}}},
 			bson.D{{Key: "attempts", Value: bson.D{{Key: "$exists", Value: false}}}},
 		}},
+	}
+
+	matchesCode := bson.D{{Key: "$eq", Value: bson.A{"$code", code}}}
+	currentAttempts := bson.D{{Key: "$ifNull", Value: bson.A{"$attempts", 0}}}
+	nextAttempt := bson.D{{Key: "$add", Value: bson.A{currentAttempts, 1}}}
+	update := mongo.Pipeline{
+		bson.D{{Key: "$set", Value: bson.D{
+			{Key: "attempts", Value: bson.D{{Key: "$cond", Value: bson.A{matchesCode, currentAttempts, nextAttempt}}}},
+			{Key: "consumed", Value: bson.D{{Key: "$cond", Value: bson.A{matchesCode, true, false}}}},
+		}}},
 	}
 
 	var updated Code
 	err := s.col.FindOneAndUpdate(
 		ctx,
 		filter,
-		bson.D{{Key: "$inc", Value: bson.D{{Key: "attempts", Value: 1}}}},
+		update,
 		options.FindOneAndUpdate().SetReturnDocument(options.After),
 	).Decode(&updated)
 	if err != nil {
 		if errors.Is(err, mongo.ErrNoDocuments) {
-			// Also clean up a code that reached the limit if a previous cleanup
-			// operation failed. The attempts filter protects a replacement code.
-			_, cleanupErr := s.col.DeleteOne(ctx, bson.D{
-				{Key: "_id", Value: owner},
-				{Key: "attempts", Value: bson.D{{Key: "$gte", Value: maxAttempts}}},
-			})
-			return cleanupErr
+			return false, nil
 		}
-		return err
+		return false, err
 	}
 
-	if updated.Attempts >= maxAttempts {
-		// The attempts predicate prevents a concurrent replacement (which resets
-		// Attempts to zero) from being deleted by this cleanup.
-		_, err = s.col.DeleteOne(ctx, bson.D{
-			{Key: "_id", Value: owner},
-			{Key: "attempts", Value: bson.D{{Key: "$gte", Value: maxAttempts}}},
-		})
-		return err
+	matched := updated.Consumed
+	if matched || updated.Attempts >= maxAttempts {
+		// Never delete by owner alone: Put may already have replaced the document.
+		// Older documents without a generation are left for the TTL index; every
+		// newly written document receives a generation in Put.
+		if !updated.Generation.IsZero() {
+			_, err = s.col.DeleteOne(ctx, bson.D{
+				{Key: "_id", Value: owner},
+				{Key: "generation", Value: updated.Generation},
+			})
+			if err != nil {
+				return false, err
+			}
+		}
 	}
-	return nil
+	return matched, nil
 }
 
 func (s *mongoStore) Delete(ctx context.Context, owner string) (bool, error) {

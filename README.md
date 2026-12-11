@@ -27,6 +27,8 @@ The service does **not** manage users, send emails or SMS, or implement authenti
 - **Raw generation** — generate codes without storing them
 - **API authentication** — Bearer-token protection on all endpoints except the health check
 - **Configurable limits** — code length, expiration, owner size, validation attempts, and request body size
+- **MongoDB authentication and TLS** — the Compose deployment enables database authentication and requires encrypted connections
+- **Structured observability** — JSON logs and Prometheus-compatible HTTP request metrics
 
 ## Architecture
 
@@ -86,7 +88,7 @@ Rules:
 2. **Storage** — Codegen generates the numeric code and stores it in MongoDB with an expiration timestamp.
 3. **Replacement** — if the owner already has an active code, it is replaced.
 4. **Validation** — the application submits owner + code for verification.
-5. **Consumption** — a successful validation atomically removes the code (prevents reuse).
+5. **Consumption** — a successful validation atomically marks the code as consumed before cleanup (prevents reuse).
 6. **Expiration** — expired codes are rejected during validation and later removed by the MongoDB TTL index.
 
 Failed validations increment an attempt counter. When `max_attempts` is reached, the code is deleted.
@@ -110,11 +112,15 @@ The recommended deployment runs the API and MongoDB together.
 cp .env.example .env
 ```
 
-2. Set `CODEGEN_API_TOKEN` to a randomly generated secret of at least 32 bytes:
+2. Generate three independent secrets with at least 32 random bytes each:
 
 ```bash
-openssl rand -hex 32
+openssl rand -hex 32  # CODEGEN_API_TOKEN
+openssl rand -hex 32  # MONGODB_ROOT_PASSWORD
+openssl rand -hex 32  # MONGODB_APP_PASSWORD
 ```
+
+Put the generated values in `.env`, keeping the usernames as URL-safe values such as `codegen-root` and `codegen-api`. The MongoDB passwords should remain hexadecimal because Compose inserts them into the MongoDB URI.
 
 3. Start the services:
 
@@ -129,6 +135,22 @@ http://127.0.0.1:3060
 ```
 
 The host port is bound to **loopback only**. For remote access, place the service on a private network and expose it through a gateway or reverse proxy with TLS.
+
+On first startup, Compose creates a private CA and a server certificate for the Docker hostname `mongodb` in the `mongodb_tls` named volume. MongoDB starts with authentication enabled and `requireTLS`; the API trusts that CA and authenticates using a dedicated `readWrite` user restricted to `codegen-codes`. MongoDB has no published host port. The root account is reserved for administration and health checks.
+
+The TLS initialization service only creates certificates when the named volume is empty. Back up that volume with the database volume. Removing volumes with `docker compose down -v` deletes both database data and the private CA/certificates.
+
+**Existing installations:** MongoDB's official image runs `MONGO_INITDB_ROOT_*` and `/docker-entrypoint-initdb.d` scripts only when `/data/db` is empty. Before upgrading a deployment that already has a `mongodb_data` volume, back it up and create both users while the old MongoDB container is still running without authentication. Load the new `.env` values into your shell, then run:
+
+```bash
+set -a && . ./.env && set +a
+docker compose exec mongodb mongosh admin --eval \
+  "db.createUser({user: '$MONGODB_ROOT_USERNAME', pwd: '$MONGODB_ROOT_PASSWORD', roles: ['root']})"
+docker compose exec mongodb mongosh codegen-codes --eval \
+  "db.createUser({user: '$MONGODB_APP_USERNAME', pwd: '$MONGODB_APP_PASSWORD', roles: [{role: 'readWrite', db: 'codegen-codes'}]})"
+```
+
+After both commands succeed, recreate the services with `docker compose up --build -d`. Do not delete a production data volume to bypass this migration.
 
 Useful commands:
 
@@ -155,7 +177,11 @@ go run .
 |---------------------|------------------------------|--------------------------------------------|
 | `CODEGEN_ADDR`      | `:3060`                      | HTTP bind address                          |
 | `CODEGEN_API_TOKEN` | *(required)*                 | Bearer authentication token (≥ 32 bytes)   |
-| `MONGODB_URI`       | `mongodb://localhost:27017`  | MongoDB connection URI                     |
+| `MONGODB_URI`       | `mongodb://localhost:27017`  | MongoDB connection URI for non-Compose deployments; include authentication and TLS options when enabled |
+| `MONGODB_ROOT_USERNAME` | —                         | MongoDB administrative user created on first initialization by Compose |
+| `MONGODB_ROOT_PASSWORD` | —                         | MongoDB administrative password (use hexadecimal output from `openssl rand -hex 32`) |
+| `MONGODB_APP_USERNAME`  | —                         | Least-privilege application user created for `codegen-codes` |
+| `MONGODB_APP_PASSWORD`  | —                         | Application password (use hexadecimal output from `openssl rand -hex 32`) |
 | `CODEGEN_CONFIG`    | System config directory      | Optional path to a custom TOML config file |
 
 ## Configuration
@@ -284,7 +310,7 @@ Invalid, expired, nonexistent, or already consumed:
 }
 ```
 
-A successful validation **consumes** the code immediately (atomic delete).
+A successful validation **consumes** the code immediately. MongoDB atomically marks the matching document as consumed, then removes it using its generation identifier. Failed attempts are incremented in the same atomic document update; a concurrent replacement cannot be removed by cleanup for the previous generation.
 
 ### Delete a code
 
@@ -309,6 +335,8 @@ Each owner maps to a single document containing:
 - the active code
 - expiration timestamp
 - failed validation attempt counter
+- unique generation identifier used to make concurrent cleanup safe
+- consumed state used to prevent code reuse
 
 Validation checks the expiration timestamp independently of the TTL cleanup process.
 
@@ -321,18 +349,26 @@ Validation checks the expiration timestamp independently of the TTL cleanup proc
 | `204`  | Code successfully deleted                     |
 | `400`  | Invalid request or configured limit exceeded  |
 | `401`  | Missing or invalid authentication token       |
+| `500`  | Secure random code generation failed          |
 | `404`  | No active code for the requested owner        |
 | `413`  | Request body exceeds the configured limit     |
 | `503`  | MongoDB unavailable                           |
 
-## Testing
+## Observability
+
+Application logs are emitted as JSON to standard output. Each HTTP request is logged with its method, ServeMux route pattern, status, and duration; raw URL paths and owner identifiers are not used as metric labels.
+
+`GET /metrics` exposes Prometheus-compatible request counters, request-duration summaries, and an in-flight request gauge. Unlike the health endpoint, `/metrics` requires the normal Bearer token.
+
+## Testing and CI
 
 ```bash
 cd src
-go test ./...
+go test -race ./...
+go vet ./...
 ```
 
-Unit tests use an in-memory storage implementation and do not require MongoDB. They cover application logic but do not replace integration tests against a real MongoDB instance.
+Unit tests use an in-memory store. The MongoDB integration test runs when `CODEGEN_TEST_MONGODB_URI` is set; otherwise it is skipped. It verifies persistence, failed-attempt counting, single-use validation, lockout cleanup, and code replacement against a real MongoDB server. The GitHub Actions workflow starts an authenticated MongoDB service, creates a least-privilege test user, and runs `go test -race ./...` on pushes and pull requests.
 
 A Bruno collection is included for HTTP endpoint testing. Set its `apiToken` environment variable to the same secret configured in `CODEGEN_API_TOKEN`.
 
@@ -352,5 +388,5 @@ Built-in protections:
 
 - Keep the service on a private network
 - Protect service-to-service communication
-- Configure MongoDB authentication and TLS
+- Keep MongoDB authentication enabled and require TLS for every connection (the default Compose deployment does both)
 - Enforce additional rate limiting at the gateway (especially on generation and validation endpoints)

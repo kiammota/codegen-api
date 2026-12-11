@@ -13,3 +13,6 @@
 .vscode/
 .idea/
 .DS_Store
+
+# MongoDB TLS material is generated into the Docker named volume.
+/secrets/

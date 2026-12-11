@@ -5,8 +5,9 @@ info:
   description: >-
     Generates, validates, and revokes temporary numeric codes by owner.
     Each owner has at most one active code. New codes replace previous ones.
-    Successful validation consumes the code; failed validations count toward
-    the configured per-code attempt limit.
+    Successful validation atomically marks the code as consumed; failed
+    validations increment the per-code attempt limit. Requests are logged as
+    JSON and Prometheus-compatible metrics are exposed at /metrics.
 servers:
   - url: http://localhost:3060
 security:
@@ -59,6 +60,7 @@ paths:
                   expires_at: { type: string, format: date-time }
         '400': { description: Invalid request or configured limit exceeded }
         '401': { description: Missing or invalid Bearer token }
+        '500': { description: Secure random code generation failed }
         '503': { description: Storage unavailable }
   /codegen/raw:
     post:
@@ -88,6 +90,7 @@ paths:
                   code: { type: string, pattern: '^[0-9]+$' }
         '400': { description: Invalid request or configured limit exceeded }
         '401': { description: Missing or invalid Bearer token }
+        '500': { description: Secure random code generation failed }
   /codegen/validate:
     post:
       summary: Validate and consume an owner's code
@@ -122,6 +125,17 @@ paths:
         '400': { description: Invalid request or configured limit exceeded }
         '401': { description: Missing or invalid Bearer token }
         '503': { description: Storage unavailable }
+  /metrics:
+    get:
+      summary: Prometheus-compatible request metrics
+      responses:
+        '200':
+          description: Metrics in Prometheus text exposition format
+          content:
+            text/plain:
+              schema:
+                type: string
+        '401': { description: Missing or invalid Bearer token }
   /codegen/{owner}:
     delete:
       summary: Revoke an owner's code

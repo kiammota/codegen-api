@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -16,8 +16,10 @@ import (
 )
 
 func main() {
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	if err := run(); err != nil {
-		log.Fatal(err)
+		slog.Error("application stopped", "error", err)
+		os.Exit(1)
 	}
 }
 
@@ -31,9 +33,9 @@ func run() error {
 		return err
 	}
 	if created {
-		log.Printf("generated default config at %s", cfgPath)
+		slog.Info("generated default config", "path", cfgPath)
 	} else {
-		log.Printf("loaded config from %s", cfgPath)
+		slog.Info("loaded config", "path", cfgPath)
 	}
 
 	addr := env("CODEGEN_ADDR", ":3060")
@@ -54,7 +56,7 @@ func run() error {
 		disCtx, disCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer disCancel()
 		if err := client.Disconnect(disCtx); err != nil {
-			log.Printf("mongo disconnect: %v", err)
+			slog.Error("MongoDB disconnect failed", "error", err)
 		}
 	}()
 
@@ -83,11 +85,11 @@ func run() error {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer shutdownCancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
-			log.Printf("http shutdown: %v", err)
+			slog.Error("HTTP shutdown failed", "error", err)
 		}
 	}()
 
-	log.Printf("listening on %s", addr)
+	slog.Info("HTTP server listening", "address", addr)
 	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
