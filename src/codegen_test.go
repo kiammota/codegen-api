@@ -285,10 +285,10 @@ func TestWrongAttemptsAreLimitedAndResetOnReplacement(t *testing.T) {
 func TestReplaceAndDeleteAreServiceScoped(t *testing.T) {
 	store := newMemStore()
 	h := newServer(store, testLimits(), testAdminToken)
-	if status, _ := request(t, h, "POST", "/codegen", `{"owner":"user","digits":8}`, testAlphaKey); status != http.StatusCreated {
+	if status, _, _ := request(t, h, "POST", "/codegen", `{"owner":"user","digits":8}`, testAlphaKey); status != http.StatusCreated {
 		t.Fatal(status)
 	}
-	if status, _ := request(t, h, "POST", "/codegen", `{"owner":"user","digits":8}`, testBetaKey); status != http.StatusCreated {
+	if status, _, _ := request(t, h, "POST", "/codegen", `{"owner":"user","digits":8}`, testBetaKey); status != http.StatusCreated {
 		t.Fatal(status)
 	}
 	if status, _, _ := request(t, h, "DELETE", "/codegen/user", "", testAlphaKey); status != http.StatusNoContent {
@@ -344,7 +344,7 @@ func TestAdminRoutesRequireAdminCredential(t *testing.T) {
 
 func TestMetricsEndpointReportsZeroInFlight(t *testing.T) {
 	h := newServer(newMemStore(), testLimits(), testAdminToken)
-	if status, _, _ := serviceRequest(t, h, "POST", "/codegen/raw", `{"digits":6}`); status != http.StatusOK {
+	if status, _ := serviceRequest(t, h, "POST", "/codegen/raw", `{"digits":6}`); status != http.StatusOK {
 		t.Fatal(status)
 	}
 	status, _, _ := request(t, h, "GET", "/metrics", "", testAdminToken)
@@ -394,7 +394,7 @@ func TestBodyLimit(t *testing.T) {
 	limits.MaxBodyBytes = 64
 	h := newServer(newMemStore(), limits, testAdminToken)
 	body := `{"owner":"` + strings.Repeat("x", 100) + `","digits":6}`
-	status, _, _ := serviceRequest(t, h, "POST", "/codegen", body)
+	status, _ := serviceRequest(t, h, "POST", "/codegen", body)
 	if status != http.StatusRequestEntityTooLarge {
 		t.Fatalf("body limit = %d", status)
 	}
