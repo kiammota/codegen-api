@@ -18,6 +18,12 @@ jobs:
           go-version-file: src/go.mod
           cache-dependency-path: src/go.sum
 
+      - name: Test local MongoDB TLS certificate helper
+        run: |
+          sh -n scripts/generate-dev-mongo-tls.sh
+          sh -n scripts/test-dev-mongo-tls.sh
+          sh scripts/test-dev-mongo-tls.sh
+
       - name: Start MongoDB with TLS
         shell: bash
         run: |
