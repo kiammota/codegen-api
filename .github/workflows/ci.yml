@@ -24,21 +24,21 @@ jobs:
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/mongo-tls"
-          openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 2 \\
-            -keyout "$RUNNER_TEMP/mongo-tls/server.key" \\
-            -out "$RUNNER_TEMP/mongo-tls/server.crt" \\
-            -subj "/CN=localhost" \\
+          openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 2 \
+            -keyout "$RUNNER_TEMP/mongo-tls/server.key" \
+            -out "$RUNNER_TEMP/mongo-tls/server.crt" \
+            -subj "/CN=localhost" \
             -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
-          cat "$RUNNER_TEMP/mongo-tls/server.crt" "$RUNNER_TEMP/mongo-tls/server.key" \\
+          cat "$RUNNER_TEMP/mongo-tls/server.crt" "$RUNNER_TEMP/mongo-tls/server.key" \
             > "$RUNNER_TEMP/mongo-tls/server.pem"
-          docker run -d --name codegen-ci-mongodb -p 27017:27017 \\
-            -v "$RUNNER_TEMP/mongo-tls:/tls:ro" mongo:8.0 \\
-            mongod --bind_ip_all --tlsMode requireTLS \\
-            --tlsCertificateKeyFile /tls/server.pem \\
+          docker run -d --name codegen-ci-mongodb -p 27017:27017 \
+            -v "$RUNNER_TEMP/mongo-tls:/tls:ro" mongo:8.0 \
+            mongod --bind_ip_all --tlsMode requireTLS \
+            --tlsCertificateKeyFile /tls/server.pem \
             --tlsAllowConnectionsWithoutCertificates
           for attempt in $(seq 1 30); do
-            if docker exec codegen-ci-mongodb mongosh --quiet --tls \\
-              --tlsAllowInvalidCertificates --host localhost:27017 \\
+            if docker exec codegen-ci-mongodb mongosh --quiet --tls \
+              --tlsAllowInvalidCertificates --host localhost:27017 \
               --eval 'db.adminCommand("ping").ok' >/dev/null 2>&1; then
               exit 0
             fi
