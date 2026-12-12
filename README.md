@@ -1,4 +1,4 @@
-# Codegen API
+# Hedwig API
 
 Self-hosted service for generating, storing, and validating temporary single-use numeric codes.
 
