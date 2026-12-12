@@ -23,6 +23,7 @@ jobs:
           sh -n scripts/generate-dev-mongo-tls.sh
           sh -n scripts/test-dev-mongo-tls.sh
           sh scripts/test-dev-mongo-tls.sh
+          sh -n scripts/bootstrap-mongo.sh
 
       - name: Start MongoDB with TLS
         shell: bash

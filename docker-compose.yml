@@ -57,53 +57,11 @@ services:
       CODEGEN_MONGO_PASSWORD: ${CODEGEN_MONGO_PASSWORD:?Set CODEGEN_MONGO_PASSWORD in .env}
     volumes:
       - mongo_tls_ca:/certs:ro
+      - ./scripts/bootstrap-mongo.sh:/scripts/bootstrap-mongo.sh:ro
     depends_on:
       mongodb:
         condition: service_started
-    entrypoint: ["/bin/sh", "-ec"]
-    command: |
-      set -eu
-
-      until mongosh --quiet --tls --tlsCAFile /certs/ca.pem --host localhost:27017 --eval 'db.adminCommand("ping").ok' >/dev/null 2>&1; do
-        sleep 2
-      done
-
-      # Create the root user on first startup (MongoDB localhost exception),
-      # or authenticate with the existing root credentials.
-      mongosh --quiet --tls --tlsCAFile /certs/ca.pem --host localhost:27017 \
-        --eval '
-          const admin = db.getSiblingDB("admin");
-          const authenticated = admin.auth(
-            process.env.MONGO_ROOT_USERNAME,
-            process.env.MONGO_ROOT_PASSWORD
-          );
-          if (authenticated !== 1) {
-            admin.createUser({
-              user: process.env.MONGO_ROOT_USERNAME,
-              pwd: process.env.MONGO_ROOT_PASSWORD,
-              roles: [{role: "root", db: "admin"}]
-            });
-          }
-        '
-
-      # Provision the application user using the root account.
-      mongosh --quiet --tls --tlsCAFile /certs/ca.pem --host localhost:27017 \
-        --username "$$MONGO_ROOT_USERNAME" --password "$$MONGO_ROOT_PASSWORD" --authenticationDatabase admin \
-        --eval '
-          const appDb = db.getSiblingDB("codegen-codes");
-          const appUser = process.env.CODEGEN_MONGO_USER;
-          const appPassword = process.env.CODEGEN_MONGO_PASSWORD;
-          const roles = [{role: "readWrite", db: "codegen-codes"}];
-          if (appDb.getUser(appUser) === null) {
-            appDb.createUser({user: appUser, pwd: appPassword, roles});
-          } else {
-            appDb.updateUser(appUser, {pwd: appPassword, roles});
-          }
-        '
-
-      mongosh --quiet --tls --tlsCAFile /certs/ca.pem --host localhost:27017 \
-        --username "$$CODEGEN_MONGO_USER" --password "$$CODEGEN_MONGO_PASSWORD" --authenticationDatabase codegen-codes \
-        --eval 'db.runCommand({ping: 1}).ok'
+    entrypoint: ["/bin/sh", "/scripts/bootstrap-mongo.sh"]
 
   codegen-api:
     build: .

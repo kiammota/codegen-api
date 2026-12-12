@@ -182,6 +182,7 @@ Service names must be lowercase slugs (letters, numbers, hyphens), 1–64 charac
 ## Running with Docker Compose
 
 The Compose stack starts MongoDB 8 with authentication, mandatory TLS, persistent volumes, and no published database port. Before MongoDB starts, the `mongo-tls-init` service runs [`scripts/generate-dev-mongo-tls.sh`](scripts/generate-dev-mongo-tls.sh) to create a local development CA and a server certificate with the required DNS/IP subject alternative names. The bootstrap service then creates the administrative user via MongoDB's localhost exception and provisions an application user with `readWrite` access to `codegen-codes` only.
+The one-shot `mongo-bootstrap` service runs [`scripts/bootstrap-mongo.sh`](scripts/bootstrap-mongo.sh) to provision and verify those users. See [MongoDB user bootstrap](docs/mongodb-bootstrap.md) for its behavior and troubleshooting guidance.
 
 These self-signed certificates are for local development only. For production, provide certificates issued by your organization's trusted CA and mount them into the MongoDB container instead. See [Local MongoDB TLS certificates](docs/development-tls.md) for certificate lifecycle and renewal instructions.
 
