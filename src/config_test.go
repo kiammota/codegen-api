@@ -29,6 +29,9 @@ func TestLoadOrCreateConfigGeneratesDefault(t *testing.T) {
 	if !strings.Contains(string(raw), "[limits]") {
 		t.Fatalf("unexpected generated TOML:\n%s", string(raw))
 	}
+	if !strings.Contains(string(raw), "send_cooldown_seconds = 60") || !strings.Contains(string(raw), "send_max_per_recipient_per_hour = 5") {
+		t.Fatalf("missing delivery limits in generated TOML:\n%s", string(raw))
+	}
 	for _, line := range strings.Split(string(raw), "\n") {
 		line = strings.TrimSpace(stripTOMLComment(line))
 		key, _, ok := strings.Cut(line, "=")
@@ -62,6 +65,8 @@ max_owner_length = 2_048
 max_attempts = 3
 default_expiration_seconds = 120
 max_expiration_seconds = 86_400
+send_cooldown_seconds = 30
+send_max_per_recipient_per_hour = 10
 `
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
@@ -80,8 +85,34 @@ max_expiration_seconds = 86_400
 		cfg.Limits.MaxAttempts != 3 ||
 		cfg.Limits.DefaultExpirationSeconds != 120 ||
 		cfg.Limits.MaxExpirationSeconds != 86400 ||
-		cfg.Limits.MaxBodyBytes != defaultConfig().Limits.MaxBodyBytes {
+		cfg.Limits.MaxBodyBytes != defaultConfig().Limits.MaxBodyBytes ||
+		cfg.Limits.SendCooldownSeconds != 30 ||
+		cfg.Limits.SendMaxPerRecipientPerHour != 10 {
 		t.Fatalf("unexpected limits: %+v", cfg.Limits)
+	}
+}
+
+func TestOldConfigWithoutDeliveryLimitsUsesDefaults(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "codegen.toml")
+	content := `
+[limits]
+max_digits = 32
+min_digits = 6
+`
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, created, err := loadOrCreateConfig(path)
+	if err != nil {
+		t.Fatalf("loadOrCreateConfig error: %v", err)
+	}
+	if created {
+		t.Fatal("expected created = false")
+	}
+	if cfg.Limits.SendCooldownSeconds != 60 || cfg.Limits.SendMaxPerRecipientPerHour != 5 {
+		t.Fatalf("expected default delivery limits, got %+v", cfg.Limits)
 	}
 }
 
@@ -95,6 +126,8 @@ func TestInvalidTOMLRejected(t *testing.T) {
 		"[limits]\nmax_attempts = 0\n",
 		"[limits]\ndefault_expiration_seconds = 500\nmax_expiration_seconds = 100\n",
 		"[limits]\nmax_digits = abc\n",
+		"[limits]\nsend_cooldown_seconds = 0\n",
+		"[limits]\nsend_max_per_recipient_per_hour = 0\n",
 	}
 	for _, body := range cases {
 		dir := t.TempDir()

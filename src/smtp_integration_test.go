@@ -1,0 +1,234 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+type mailpitSummary struct {
+	Messages []struct {
+		ID      string `json:"ID"`
+		Subject string `json:"Subject"`
+		From    struct {
+			Name    string `json:"Name"`
+			Address string `json:"Address"`
+		} `json:"From"`
+		To []struct {
+			Address string `json:"Address"`
+		} `json:"To"`
+	} `json:"messages"`
+}
+
+type mailpitMessage struct {
+	ID      string `json:"ID"`
+	Subject string `json:"Subject"`
+	Text    string `json:"Text"`
+	From    struct {
+		Name    string `json:"Name"`
+		Address string `json:"Address"`
+	} `json:"From"`
+	To []struct {
+		Address string `json:"Address"`
+	} `json:"To"`
+}
+
+func mailpitClient(t *testing.T) (smtpHost string, smtpPort int, apiBase string) {
+	t.Helper()
+	smtpAddr := os.Getenv("CODEGEN_TEST_SMTP_ADDR")
+	apiBase = strings.TrimRight(os.Getenv("CODEGEN_TEST_MAILPIT_API"), "/")
+	if smtpAddr == "" || apiBase == "" {
+		t.Skip("CODEGEN_TEST_SMTP_ADDR and CODEGEN_TEST_MAILPIT_API are not configured")
+	}
+	host, portStr, ok := strings.Cut(smtpAddr, ":")
+	if !ok {
+		t.Fatalf("invalid CODEGEN_TEST_SMTP_ADDR %q", smtpAddr)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatalf("invalid SMTP port in %q: %v", smtpAddr, err)
+	}
+	return host, port, apiBase
+}
+
+func clearMailpit(t *testing.T, apiBase string) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodDelete, apiBase+"/api/v1/messages", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE /api/v1/messages = %d", resp.StatusCode)
+	}
+}
+
+func TestSMTPIntegrationMailpit(t *testing.T) {
+	host, port, apiBase := mailpitClient(t)
+	clearMailpit(t, apiBase)
+
+	sender, err := newSMTPSender(&smtpConfig{
+		Host:        host,
+		Port:        port,
+		Security:    smtpSecurityNone,
+		FromAddress: "no-reply@codegen.local",
+		Timeout:     5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = sender.Send(context.Background(), Message{
+		To:       "maria@example.com",
+		FromName: "Gavion",
+		Subject:  "Seu código de acesso",
+		Text:     "Olá Maria, seu código é 482910.",
+	})
+	if err != nil {
+		t.Fatalf("Send failed: %v", err)
+	}
+
+	resp, err := http.Get(apiBase + "/api/v1/messages")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var list mailpitSummary
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Messages) != 1 {
+		t.Fatalf("messages = %d, want 1", len(list.Messages))
+	}
+	msgID := list.Messages[0].ID
+
+	detailResp, err := http.Get(apiBase + "/api/v1/message/" + msgID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer detailResp.Body.Close()
+	var detail mailpitMessage
+	if err := json.NewDecoder(detailResp.Body).Decode(&detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.From.Address != "no-reply@codegen.local" || detail.From.Name != "Gavion" {
+		t.Fatalf("unexpected From: %+v", detail.From)
+	}
+	if len(detail.To) != 1 || detail.To[0].Address != "maria@example.com" {
+		t.Fatalf("unexpected To: %+v", detail.To)
+	}
+	if detail.Subject != "Seu código de acesso" {
+		t.Fatalf("unexpected Subject: %q", detail.Subject)
+	}
+	if !strings.Contains(detail.Text, "Olá Maria, seu código é 482910.") {
+		t.Fatalf("unexpected Text: %q", detail.Text)
+	}
+
+	hdrResp, err := http.Get(apiBase + "/api/v1/message/" + msgID + "/headers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hdrResp.Body.Close()
+	var headers map[string][]string
+	if err := json.NewDecoder(hdrResp.Body).Decode(&headers); err != nil {
+		t.Fatal(err)
+	}
+	autoSub := headers["Auto-Submitted"]
+	if len(autoSub) == 0 || autoSub[0] != "auto-generated" {
+		t.Fatalf("missing Auto-Submitted header: %v", headers)
+	}
+}
+
+func TestSMTPIntegrationClosedPortHonorsTimeout(t *testing.T) {
+	sender, err := newSMTPSender(&smtpConfig{
+		Host:        "127.0.0.1",
+		Port:        19999,
+		Security:    smtpSecurityNone,
+		FromAddress: "no-reply@codegen.local",
+		Timeout:     2 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	err = sender.Send(context.Background(), Message{
+		To:      "maria@example.com",
+		Subject: "Test",
+		Text:    "Code 123456",
+	})
+	if err == nil {
+		t.Fatal("expected error for closed port")
+	}
+	if elapsed := time.Since(start); elapsed > 4*time.Second {
+		t.Fatalf("closed port took %v, expected <= 4s", elapsed)
+	}
+}
+
+func TestSMTPIntegrationEndToEndHandlerAndValidate(t *testing.T) {
+	host, port, apiBase := mailpitClient(t)
+	clearMailpit(t, apiBase)
+
+	sender, err := newSMTPSender(&smtpConfig{
+		Host:        host,
+		Port:        port,
+		Security:    smtpSecurityNone,
+		FromAddress: "no-reply@codegen.local",
+		Timeout:     5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat, err := loadTemplatesDir(filepath.Join("testdata", "templates", "valid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := newServerWithEmail(newMemStore(), testLimits(), testAdminToken, cat, sender)
+
+	st, res, _ := request(t, h, http.MethodPost, "/codegen/send/email", `{"owner":"e2e-user","to":"e2e@example.com","digits":6,"template":"login","locale":"pt-BR","variables":{"name":"Maria"}}`, testAlphaKey)
+	if st != http.StatusOK || res["sent"] != true {
+		t.Fatalf("send = %d %v", st, res)
+	}
+
+	resp, err := http.Get(apiBase + "/api/v1/messages")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var list mailpitSummary
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Messages) != 1 {
+		t.Fatalf("messages = %d, want 1", len(list.Messages))
+	}
+
+	detailResp, err := http.Get(apiBase + "/api/v1/message/" + list.Messages[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer detailResp.Body.Close()
+	var detail mailpitMessage
+	if err := json.NewDecoder(detailResp.Body).Decode(&detail); err != nil {
+		t.Fatal(err)
+	}
+	code := regexp.MustCompile(`\b[0-9]{6}\b`).FindString(detail.Text)
+	if code == "" {
+		t.Fatalf("code not found in Mailpit message: %q", detail.Text)
+	}
+
+	st, valRes, _ := request(t, h, http.MethodPost, "/codegen/validate", `{"owner":"e2e-user","code":"`+code+`"}`, testAlphaKey)
+	if st != http.StatusOK || valRes["valid"] != true {
+		t.Fatalf("validate = %d %v", st, valRes)
+	}
+}

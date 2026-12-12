@@ -2,7 +2,11 @@ module codegen
 
 go 1.26.2
 
-require go.mongodb.org/mongo-driver/v2 v2.10.1
+require (
+	github.com/wneessen/go-mail v0.8.2
+	go.mongodb.org/mongo-driver/v2 v2.10.1
+	go.yaml.in/yaml/v3 v3.0.6
+)
 
 require (
 	github.com/klauspost/compress v1.20.3 // indirect

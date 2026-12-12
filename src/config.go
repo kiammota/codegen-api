@@ -14,13 +14,15 @@ import (
 // Limits holds all configurable validation and payload limits loaded from codegen.toml.
 // Network binding (port/address) is intentionally configured via CODEGEN_ADDR, not TOML.
 type Limits struct {
-	MaxDigits                int
-	MinDigits                int
-	MaxOwnerLength           int
-	MaxAttempts              int
-	DefaultExpirationSeconds int
-	MaxExpirationSeconds     int
-	MaxBodyBytes             int64
+	MaxDigits                  int
+	MinDigits                  int
+	MaxOwnerLength             int
+	MaxAttempts                int
+	DefaultExpirationSeconds   int
+	MaxExpirationSeconds       int
+	MaxBodyBytes               int64
+	SendCooldownSeconds        int
+	SendMaxPerRecipientPerHour int
 }
 
 // Config represents the contents of codegen.toml.
@@ -31,13 +33,15 @@ type Config struct {
 func defaultConfig() Config {
 	return Config{
 		Limits: Limits{
-			MaxDigits:                128,
-			MinDigits:                6,
-			MaxOwnerLength:           4096,
-			MaxAttempts:              5,
-			DefaultExpirationSeconds: 300,
-			MaxExpirationSeconds:     30 * 24 * 3600, // 2592000 (30 days)
-			MaxBodyBytes:             1 << 20,        // 1048576 (1 MiB)
+			MaxDigits:                  128,
+			MinDigits:                  6,
+			MaxOwnerLength:             4096,
+			MaxAttempts:                5,
+			DefaultExpirationSeconds:   300,
+			MaxExpirationSeconds:       30 * 24 * 3600, // 2592000 (30 days)
+			MaxBodyBytes:               1 << 20,        // 1048576 (1 MiB)
+			SendCooldownSeconds:        60,
+			SendMaxPerRecipientPerHour: 5,
 		},
 	}
 }
@@ -65,6 +69,12 @@ func (c Config) validate() error {
 	if l.MaxBodyBytes < 64 {
 		return errors.New("limits.max_body_bytes must be >= 64")
 	}
+	if l.SendCooldownSeconds < 1 {
+		return errors.New("limits.send_cooldown_seconds must be >= 1")
+	}
+	if l.SendMaxPerRecipientPerHour < 1 {
+		return errors.New("limits.send_max_per_recipient_per_hour must be >= 1")
+	}
 	return nil
 }
 
@@ -79,6 +89,25 @@ func resolveConfigPath() (string, error) {
 		return "", fmt.Errorf("resolve user config dir: %w", err)
 	}
 	return filepath.Join(dir, "codegen.toml"), nil
+}
+
+// loadConfigReadOnly reads and validates the TOML config at path without creating it if missing.
+func loadConfigReadOnly(path string) (cfg Config, exists bool, err error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return defaultConfig(), false, nil
+		}
+		return Config{}, false, fmt.Errorf("read config %q: %w", path, err)
+	}
+	cfg, err = parseConfigTOML(data)
+	if err != nil {
+		return Config{}, true, fmt.Errorf("parse config %q: %w", path, err)
+	}
+	if err := cfg.validate(); err != nil {
+		return Config{}, true, fmt.Errorf("invalid config %q: %w", path, err)
+	}
+	return cfg, true, nil
 }
 
 // loadOrCreateConfig reads the TOML config at path, or auto-generates it with defaults if missing.
@@ -155,6 +184,8 @@ max_attempts = %d
 default_expiration_seconds = %d
 max_expiration_seconds = %d
 max_body_bytes = %d
+send_cooldown_seconds = %d
+send_max_per_recipient_per_hour = %d
 `,
 		l.MaxDigits,
 		l.MinDigits,
@@ -163,6 +194,8 @@ max_body_bytes = %d
 		l.DefaultExpirationSeconds,
 		l.MaxExpirationSeconds,
 		l.MaxBodyBytes,
+		l.SendCooldownSeconds,
+		l.SendMaxPerRecipientPerHour,
 	)
 }
 
@@ -223,6 +256,10 @@ func parseConfigTOML(data []byte) (Config, error) {
 			cfg.Limits.MaxExpirationSeconds = int(val)
 		case "max_body_bytes":
 			cfg.Limits.MaxBodyBytes = val
+		case "send_cooldown_seconds":
+			cfg.Limits.SendCooldownSeconds = int(val)
+		case "send_max_per_recipient_per_hour":
+			cfg.Limits.SendMaxPerRecipientPerHour = int(val)
 		default:
 			return Config{}, fmt.Errorf("line %d: unknown key %q", lineNum, key)
 		}

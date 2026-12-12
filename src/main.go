@@ -16,6 +16,17 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "check" {
+		report, err := runCheck(os.Args[2:])
+		if report != "" {
+			_, _ = fmt.Fprint(os.Stdout, report)
+		}
+		if err != nil {
+			os.Exit(1)
+		}
+		return
+	}
+
 	if err := run(); err != nil {
 		slog.Error("application stopped", "error", err)
 		os.Exit(1)
@@ -36,6 +47,32 @@ func run() error {
 		slog.Info("generated default configuration", "path", cfgPath)
 	} else {
 		slog.Info("loaded configuration", "path", cfgPath)
+	}
+
+	templatesDir := os.Getenv("CODEGEN_TEMPLATES_DIR")
+	templates, err := loadTemplatesDir(templatesDir)
+	if err != nil {
+		return fmt.Errorf("load templates: %w", err)
+	}
+	if templates != nil {
+		st := templates.stats()
+		slog.Info("loaded email templates", "dir", templatesDir, "services", st.Services, "templates", st.Templates, "locales", st.Locales)
+	}
+
+	smtpCfg, err := loadSMTPConfigFromEnv()
+	if err != nil {
+		return fmt.Errorf("configure SMTP: %w", err)
+	}
+	var sender Sender
+	if smtpCfg == nil {
+		slog.Info("email delivery disabled")
+	} else {
+		s, err := newSMTPSender(smtpCfg)
+		if err != nil {
+			return fmt.Errorf("initialize SMTP sender: %w", err)
+		}
+		sender = s
+		slog.Info("email delivery enabled", "host", smtpCfg.Host, "port", smtpCfg.Port, "security", smtpCfg.Security, "timeout", smtpCfg.Timeout.String())
 	}
 
 	addr := env("CODEGEN_ADDR", ":3060")
@@ -68,7 +105,7 @@ func run() error {
 	}
 	server := &http.Server{
 		Addr:              addr,
-		Handler:           newServer(store, cfg.Limits, adminToken),
+		Handler:           newServerWithEmail(store, cfg.Limits, adminToken, templates, sender),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,

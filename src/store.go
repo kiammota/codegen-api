@@ -39,13 +39,19 @@ type Store interface {
 	RotateServiceKey(context.Context, string, string, time.Time) (bool, error)
 	RevokeService(context.Context, string, time.Time) (bool, error)
 	Put(context.Context, Code) error
+	PutWithGeneration(context.Context, Code) (string, error)
 	Validate(context.Context, string, string, string, time.Time, int) (bool, error)
 	Delete(context.Context, string, string) (bool, error)
+	DeleteGeneration(context.Context, string, string, string) (bool, error)
+	AcquireSendSlot(context.Context, string, time.Time, time.Duration) (bool, time.Duration, error)
+	ReleaseSendSlot(context.Context, string, time.Time) error
+	AllowRecipient(context.Context, string, time.Time, time.Duration, int) (bool, error)
 }
 
 type mongoStore struct {
-	codes    *mongo.Collection
-	services *mongo.Collection
+	codes      *mongo.Collection
+	services   *mongo.Collection
+	deliveries *mongo.Collection
 }
 
 func newMongoStore(ctx context.Context, db *mongo.Database) (*mongoStore, error) {
@@ -54,6 +60,7 @@ func newMongoStore(ctx context.Context, db *mongo.Database) (*mongoStore, error)
 	}
 	codes := db.Collection("codes")
 	services := db.Collection("services")
+	deliveries := db.Collection("deliveries")
 
 	// Preserve pre-multiservice records and assign them to the reserved legacy service.
 	_, err := codes.UpdateMany(ctx, bson.D{{Key: "service", Value: bson.D{{Key: "$exists", Value: false}}}}, mongo.Pipeline{
@@ -83,7 +90,14 @@ func newMongoStore(ctx context.Context, db *mongo.Database) (*mongoStore, error)
 	if err != nil {
 		return nil, err
 	}
-	return &mongoStore{codes: codes, services: services}, nil
+	_, err = deliveries.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys:    bson.D{{Key: "expires_at", Value: 1}},
+		Options: options.Index().SetExpireAfterSeconds(0),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &mongoStore{codes: codes, services: services, deliveries: deliveries}, nil
 }
 
 func (s *mongoStore) Ping(ctx context.Context) error {
@@ -139,6 +153,11 @@ func (s *mongoStore) RevokeService(ctx context.Context, name string, now time.Ti
 }
 
 func (s *mongoStore) Put(ctx context.Context, item Code) error {
+	_, err := s.PutWithGeneration(ctx, item)
+	return err
+}
+
+func (s *mongoStore) PutWithGeneration(ctx context.Context, item Code) (string, error) {
 	item.Generation = bson.NewObjectID().Hex()
 	item.Attempts = 0
 	item.Consumed = false
@@ -147,7 +166,10 @@ func (s *mongoStore) Put(ctx context.Context, item Code) error {
 		item,
 		options.Replace().SetUpsert(true),
 	)
-	return err
+	if err != nil {
+		return "", err
+	}
+	return item.Generation, nil
 }
 
 // Validate updates the matched record atomically. Cleanup is generation-scoped,
@@ -199,4 +221,77 @@ func (s *mongoStore) Delete(ctx context.Context, service, owner string) (bool, e
 		return false, err
 	}
 	return res.DeletedCount > 0, nil
+}
+
+func (s *mongoStore) DeleteGeneration(ctx context.Context, service, owner, generation string) (bool, error) {
+	res, err := s.codes.DeleteOne(ctx, bson.D{
+		{Key: "service", Value: service},
+		{Key: "owner", Value: owner},
+		{Key: "generation", Value: generation},
+	})
+	if err != nil {
+		return false, err
+	}
+	return res.DeletedCount > 0, nil
+}
+
+func (s *mongoStore) AcquireSendSlot(ctx context.Context, key string, now time.Time, cooldown time.Duration) (bool, time.Duration, error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		filter := bson.D{
+			{Key: "_id", Value: key},
+			{Key: "available_at", Value: bson.D{{Key: "$lte", Value: now}}},
+		}
+		update := bson.D{{Key: "$set", Value: bson.D{
+			{Key: "available_at", Value: now.Add(cooldown)},
+			{Key: "expires_at", Value: now.Add(cooldown + time.Hour)},
+		}}}
+		_, err := s.deliveries.UpdateOne(ctx, filter, update, options.UpdateOne().SetUpsert(true))
+		if err == nil {
+			return true, 0, nil
+		}
+		if !mongo.IsDuplicateKeyError(err) {
+			return false, 0, err
+		}
+
+		var doc struct {
+			AvailableAt time.Time `bson:"available_at"`
+		}
+		err = s.deliveries.FindOne(ctx, bson.D{{Key: "_id", Value: key}}).Decode(&doc)
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			continue
+		}
+		if err != nil {
+			return false, 0, err
+		}
+		retryAfter := doc.AvailableAt.Sub(now)
+		if retryAfter <= 0 {
+			continue
+		}
+		return false, retryAfter, nil
+	}
+	return false, time.Second, nil
+}
+
+func (s *mongoStore) ReleaseSendSlot(ctx context.Context, key string, _ time.Time) error {
+	_, err := s.deliveries.DeleteOne(ctx, bson.D{{Key: "_id", Value: key}})
+	return err
+}
+
+func (s *mongoStore) AllowRecipient(ctx context.Context, key string, now time.Time, window time.Duration, max int) (bool, error) {
+	var doc struct {
+		Count int `bson:"count"`
+	}
+	err := s.deliveries.FindOneAndUpdate(
+		ctx,
+		bson.D{{Key: "_id", Value: key}},
+		bson.D{
+			{Key: "$inc", Value: bson.D{{Key: "count", Value: 1}}},
+			{Key: "$setOnInsert", Value: bson.D{{Key: "expires_at", Value: now.Add(window + 2*time.Hour)}}},
+		},
+		options.FindOneAndUpdate().SetUpsert(true).SetReturnDocument(options.After),
+	).Decode(&doc)
+	if err != nil {
+		return false, err
+	}
+	return doc.Count <= max, nil
 }

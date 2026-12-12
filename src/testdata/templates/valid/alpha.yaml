@@ -1,0 +1,23 @@
+service: alpha
+default_locale: pt-BR
+
+templates:
+  login:
+    variables: [name]
+    email:
+      pt-BR:
+        from_name: Alpha
+        subject: Seu código de acesso
+        text: |-
+          Olá {{.name}},
+
+          Seu código é {{.code}}.
+          Ele expira em {{.expires_in_minutes}} minutos.
+      en:
+        from_name: Alpha
+        subject: Your access code
+        text: |-
+          Hello {{.name}},
+
+          Your code is {{.code}}.
+          It expires in {{.expires_in_minutes}} minutes.

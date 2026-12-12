@@ -1,0 +1,14 @@
+service: alpha
+default_locale: en
+
+templates:
+  login:
+    variables: [name]
+    sms:
+      en:
+        text: "Your code is {{.code}}"
+    email:
+      en:
+        from_name: Alpha
+        subject: Code
+        text: "Code: {{.code}}"

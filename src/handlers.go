@@ -27,16 +27,31 @@ type server struct {
 	adminToken string
 	now        func() time.Time
 	metrics    *requestMetrics
+	templates  *templateCatalog
+	sender     Sender
 }
 
 var serviceNamePattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$`)
 
 func newServer(store Store, limits Limits, adminToken string) http.Handler {
-	s := &server{store: store, limits: limits, adminToken: adminToken, now: time.Now, metrics: newRequestMetrics()}
+	return newServerWithEmail(store, limits, adminToken, nil, nil)
+}
+
+func newServerWithEmail(store Store, limits Limits, adminToken string, templates *templateCatalog, sender Sender) http.Handler {
+	s := &server{
+		store:      store,
+		limits:     limits,
+		adminToken: adminToken,
+		now:        time.Now,
+		metrics:    newRequestMetrics(),
+		templates:  templates,
+		sender:     sender,
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /codegen", s.health)
 	mux.HandleFunc("POST /codegen/raw", s.raw)
 	mux.HandleFunc("POST /codegen", s.create)
+	mux.HandleFunc("POST /codegen/send/email", s.sendEmail)
 	mux.HandleFunc("POST /codegen/validate", s.validate)
 	mux.HandleFunc("DELETE /codegen/{owner}", s.remove)
 	mux.HandleFunc("GET /metrics", s.metrics.ServeHTTP)
@@ -123,8 +138,8 @@ func (s *server) raw(w http.ResponseWriter, r *http.Request) {
 	if !s.readJSON(w, r, &req) {
 		return
 	}
-	if req.Digits < s.limits.MinDigits || req.Digits > s.limits.MaxDigits {
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("digits must be between %d and %d", s.limits.MinDigits, s.limits.MaxDigits))
+	if errMsg := validateDigits(req.Digits, s.limits.MinDigits, s.limits.MaxDigits); errMsg != "" {
+		writeError(w, http.StatusBadRequest, errMsg)
 		return
 	}
 	code, err := generateCode(req.Digits, s.limits.MinDigits, s.limits.MaxDigits)
@@ -136,6 +151,32 @@ func (s *server) raw(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"service": serviceFromContext(r.Context()), "code": code})
 }
 
+func validateOwner(raw string, maxLen int) (string, string) {
+	owner := strings.TrimSpace(raw)
+	if owner == "" || len(owner) > maxLen {
+		return "", fmt.Sprintf("owner is required (max %d characters)", maxLen)
+	}
+	return owner, ""
+}
+
+func validateDigits(digits, minDigits, maxDigits int) string {
+	if digits < minDigits || digits > maxDigits {
+		return fmt.Sprintf("digits must be between %d and %d", minDigits, maxDigits)
+	}
+	return ""
+}
+
+func validateExpiration(raw *int, defaultExp, maxExp int) (int, string) {
+	expiration := defaultExp
+	if raw != nil {
+		expiration = *raw
+		if expiration < 1 || expiration > maxExp {
+			return 0, fmt.Sprintf("expiration_seconds must be between 1 and %d", maxExp)
+		}
+	}
+	return expiration, ""
+}
+
 func (s *server) create(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Owner             string `json:"owner"`
@@ -145,22 +186,19 @@ func (s *server) create(w http.ResponseWriter, r *http.Request) {
 	if !s.readJSON(w, r, &req) {
 		return
 	}
-	req.Owner = strings.TrimSpace(req.Owner)
-	if req.Owner == "" || len(req.Owner) > s.limits.MaxOwnerLength {
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("owner is required (max %d characters)", s.limits.MaxOwnerLength))
+	owner, errMsg := validateOwner(req.Owner, s.limits.MaxOwnerLength)
+	if errMsg != "" {
+		writeError(w, http.StatusBadRequest, errMsg)
 		return
 	}
-	if req.Digits < s.limits.MinDigits || req.Digits > s.limits.MaxDigits {
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("digits must be between %d and %d", s.limits.MinDigits, s.limits.MaxDigits))
+	if errMsg := validateDigits(req.Digits, s.limits.MinDigits, s.limits.MaxDigits); errMsg != "" {
+		writeError(w, http.StatusBadRequest, errMsg)
 		return
 	}
-	expiration := s.limits.DefaultExpirationSeconds
-	if req.ExpirationSeconds != nil {
-		expiration = *req.ExpirationSeconds
-		if expiration < 1 || expiration > s.limits.MaxExpirationSeconds {
-			writeError(w, http.StatusBadRequest, fmt.Sprintf("expiration_seconds must be between 1 and %d", s.limits.MaxExpirationSeconds))
-			return
-		}
+	expiration, errMsg := validateExpiration(req.ExpirationSeconds, s.limits.DefaultExpirationSeconds, s.limits.MaxExpirationSeconds)
+	if errMsg != "" {
+		writeError(w, http.StatusBadRequest, errMsg)
+		return
 	}
 	code, err := generateCode(req.Digits, s.limits.MinDigits, s.limits.MaxDigits)
 	if err != nil {
@@ -170,12 +208,12 @@ func (s *server) create(w http.ResponseWriter, r *http.Request) {
 	}
 	service := serviceFromContext(r.Context())
 	expiresAt := s.now().UTC().Add(time.Duration(expiration) * time.Second)
-	if err := s.store.Put(r.Context(), Code{Service: service, Owner: req.Owner, Code: code, ExpiresAt: expiresAt}); err != nil {
+	if err := s.store.Put(r.Context(), Code{Service: service, Owner: owner, Code: code, ExpiresAt: expiresAt}); err != nil {
 		slog.Error("code storage failed", "operation", "put", "service", service, "error", err)
 		writeError(w, http.StatusServiceUnavailable, "storage unavailable")
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"service": service, "owner": req.Owner, "code": code, "expires_at": expiresAt})
+	writeJSON(w, http.StatusCreated, map[string]any{"service": service, "owner": owner, "code": code, "expires_at": expiresAt})
 }
 
 func (s *server) validate(w http.ResponseWriter, r *http.Request) {

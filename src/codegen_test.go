@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -21,10 +22,13 @@ const (
 )
 
 type memStore struct {
-	mu       sync.Mutex
-	codes    map[string]Code
-	services map[string]Service
-	pingErr  error
+	mu         sync.Mutex
+	codes      map[string]Code
+	services   map[string]Service
+	slots      map[string]time.Time
+	recipients map[string]int
+	genSeq     int
+	pingErr    error
 }
 
 func newMemStore() *memStore {
@@ -34,6 +38,8 @@ func newMemStore() *memStore {
 			"alpha": {Name: "alpha", KeyHash: hashServiceKey(testAlphaKey), Active: true},
 			"beta":  {Name: "beta", KeyHash: hashServiceKey(testBetaKey), Active: true},
 		},
+		slots:      map[string]time.Time{},
+		recipients: map[string]int{},
 	}
 }
 
@@ -101,12 +107,19 @@ func (m *memStore) RevokeService(_ context.Context, name string, now time.Time) 
 	return true, nil
 }
 
-func (m *memStore) Put(_ context.Context, item Code) error {
+func (m *memStore) Put(ctx context.Context, item Code) error {
+	_, err := m.PutWithGeneration(ctx, item)
+	return err
+}
+
+func (m *memStore) PutWithGeneration(_ context.Context, item Code) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.genSeq++
+	item.Generation = fmt.Sprintf("gen-%d", m.genSeq)
 	item.Attempts, item.Consumed = 0, false
 	m.codes[scopedKey(item.Service, item.Owner)] = item
-	return nil
+	return item.Generation, nil
 }
 
 func (m *memStore) Validate(_ context.Context, service, owner, code string, now time.Time, maxAttempts int) (bool, error) {
@@ -137,6 +150,42 @@ func (m *memStore) Delete(_ context.Context, service, owner string) (bool, error
 	_, ok := m.codes[key]
 	delete(m.codes, key)
 	return ok, nil
+}
+
+func (m *memStore) DeleteGeneration(_ context.Context, service, owner, generation string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := scopedKey(service, owner)
+	item, ok := m.codes[key]
+	if !ok || item.Generation != generation {
+		return false, nil
+	}
+	delete(m.codes, key)
+	return true, nil
+}
+
+func (m *memStore) AcquireSendSlot(_ context.Context, key string, now time.Time, cooldown time.Duration) (bool, time.Duration, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if avail, exists := m.slots[key]; exists && avail.After(now) {
+		return false, avail.Sub(now), nil
+	}
+	m.slots[key] = now.Add(cooldown)
+	return true, 0, nil
+}
+
+func (m *memStore) ReleaseSendSlot(_ context.Context, key string, _ time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.slots, key)
+	return nil
+}
+
+func (m *memStore) AllowRecipient(_ context.Context, key string, _ time.Time, _ time.Duration, max int) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.recipients[key]++
+	return m.recipients[key] <= max, nil
 }
 
 func testLimits() Limits { return defaultConfig().Limits }
