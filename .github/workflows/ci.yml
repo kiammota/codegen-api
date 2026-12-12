@@ -10,8 +10,6 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    env:
-      CODEGEN_TEST_MONGODB_URI: mongodb://localhost:27017/?directConnection=true&tls=true&tlsInsecure=true
     steps:
       - uses: actions/checkout@v4
 
@@ -23,22 +21,55 @@ jobs:
       - name: Start MongoDB with TLS
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p "$RUNNER_TEMP/mongo-tls"
+
+          # Create a temporary CA and a server certificate signed by it.
           openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 2 \
+            -keyout "$RUNNER_TEMP/mongo-tls/ca.key" \
+            -out "$RUNNER_TEMP/mongo-tls/ca.crt" \
+            -subj "/CN=Codegen CI MongoDB CA" \
+            -addext "basicConstraints=critical,CA:TRUE" \
+            -addext "keyUsage=critical,keyCertSign,cRLSign"
+
+          openssl req -new -newkey rsa:2048 -nodes -sha256 \
             -keyout "$RUNNER_TEMP/mongo-tls/server.key" \
+            -out "$RUNNER_TEMP/mongo-tls/server.csr" \
+            -subj "/CN=localhost"
+
+          cat > "$RUNNER_TEMP/mongo-tls/server.ext" <<'EOF'
+          subjectAltName=DNS:localhost,IP:127.0.0.1
+          basicConstraints=critical,CA:FALSE
+          keyUsage=critical,digitalSignature,keyEncipherment
+          extendedKeyUsage=serverAuth
+          EOF
+
+          openssl x509 -req \
+            -in "$RUNNER_TEMP/mongo-tls/server.csr" \
+            -CA "$RUNNER_TEMP/mongo-tls/ca.crt" \
+            -CAkey "$RUNNER_TEMP/mongo-tls/ca.key" \
+            -CAcreateserial \
             -out "$RUNNER_TEMP/mongo-tls/server.crt" \
-            -subj "/CN=localhost" \
-            -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
+            -days 2 -sha256 \
+            -extfile "$RUNNER_TEMP/mongo-tls/server.ext"
+
           cat "$RUNNER_TEMP/mongo-tls/server.crt" "$RUNNER_TEMP/mongo-tls/server.key" \
             > "$RUNNER_TEMP/mongo-tls/server.pem"
+          rm -f "$RUNNER_TEMP/mongo-tls/ca.key" "$RUNNER_TEMP/mongo-tls/server.csr" "$RUNNER_TEMP/mongo-tls/server.ext"
+
+          # Make the Go driver verify MongoDB's certificate against this CA.
+          echo "CODEGEN_TEST_MONGODB_URI=mongodb://localhost:27017/?directConnection=true&tls=true&tlsCAFile=$RUNNER_TEMP/mongo-tls/ca.crt" >> "$GITHUB_ENV"
+
           docker run -d --name codegen-ci-mongodb -p 27017:27017 \
             -v "$RUNNER_TEMP/mongo-tls:/tls:ro" mongo:8.0 \
             mongod --bind_ip_all --tlsMode requireTLS \
             --tlsCertificateKeyFile /tls/server.pem \
+            --tlsCAFile /tls/ca.crt \
             --tlsAllowConnectionsWithoutCertificates
+
           for attempt in $(seq 1 30); do
             if docker exec codegen-ci-mongodb mongosh --quiet --tls \
-              --tlsAllowInvalidCertificates --host localhost:27017 \
+              --tlsCAFile /tls/ca.crt --host localhost:27017 \
               --eval 'db.adminCommand("ping").ok' >/dev/null 2>&1; then
               exit 0
             fi
