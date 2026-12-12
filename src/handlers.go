@@ -145,7 +145,8 @@ func (s *server) create(w http.ResponseWriter, r *http.Request) {
 	if !s.readJSON(w, r, &req) {
 		return
 	}
-	if strings.TrimSpace(req.Owner) == "" || len(req.Owner) > s.limits.MaxOwnerLength {
+	req.Owner = strings.TrimSpace(req.Owner)
+	if req.Owner == "" || len(req.Owner) > s.limits.MaxOwnerLength {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("owner is required (max %d characters)", s.limits.MaxOwnerLength))
 		return
 	}
@@ -185,7 +186,8 @@ func (s *server) validate(w http.ResponseWriter, r *http.Request) {
 	if !s.readJSON(w, r, &req) {
 		return
 	}
-	if strings.TrimSpace(req.Owner) == "" || len(req.Owner) > s.limits.MaxOwnerLength || !validNumericCode(req.Code, s.limits.MinDigits, s.limits.MaxDigits) {
+	req.Owner = strings.TrimSpace(req.Owner)
+	if req.Owner == "" || len(req.Owner) > s.limits.MaxOwnerLength || !validNumericCode(req.Code, s.limits.MinDigits, s.limits.MaxDigits) {
 		writeError(w, http.StatusBadRequest, "owner and a numeric code within configured limits are required")
 		return
 	}
@@ -212,8 +214,8 @@ func validNumericCode(code string, minDigits, maxDigits int) bool {
 }
 
 func (s *server) remove(w http.ResponseWriter, r *http.Request) {
-	owner := r.PathValue("owner")
-	if strings.TrimSpace(owner) == "" || len(owner) > s.limits.MaxOwnerLength {
+	owner := strings.TrimSpace(r.PathValue("owner"))
+	if owner == "" || len(owner) > s.limits.MaxOwnerLength {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("owner is required (max %d characters)", s.limits.MaxOwnerLength))
 		return
 	}

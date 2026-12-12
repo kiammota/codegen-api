@@ -84,10 +84,35 @@ services:
     command: |
       until mongosh --quiet --tls --tlsCAFile /certs/ca.pem --host localhost:27017 --eval 'db.adminCommand("ping").ok' >/dev/null 2>&1; do sleep 2; done
       mongosh --quiet --tls --tlsCAFile /certs/ca.pem --host localhost:27017 \
-        --eval 'try { db.getSiblingDB("admin").createUser({user: process.env.MONGO_ROOT_USERNAME, pwd: process.env.MONGO_ROOT_PASSWORD, roles: [{role: "root", db: "admin"}]}); } catch (e) { if (e.code !== 13 && e.code !== 51003) { throw e; } }'
+        --eval '
+          const admin = db.getSiblingDB("admin");
+          const authenticated = admin.auth(
+            process.env.MONGO_ROOT_USERNAME,
+            process.env.MONGO_ROOT_PASSWORD
+          );
+          if (authenticated !== 1) {
+            admin.createUser({
+              user: process.env.MONGO_ROOT_USERNAME,
+              pwd: process.env.MONGO_ROOT_PASSWORD,
+              roles: [{role: "root", db: "admin"}]
+            });
+          }
+        '
       mongosh --quiet --tls --tlsCAFile /certs/ca.pem --host localhost:27017 \
         --username "$$MONGO_ROOT_USERNAME" --password "$$MONGO_ROOT_PASSWORD" --authenticationDatabase admin \
-        --eval 'try { db.getSiblingDB("codegen-codes").createUser({user: process.env.CODEGEN_MONGO_USER, pwd: process.env.CODEGEN_MONGO_PASSWORD, roles: [{role: "readWrite", db: "codegen-codes"}]}); } catch (e) { if (e.code !== 51003) { throw e; } }'
+        --eval '
+          const appDb = db.getSiblingDB("codegen-codes");
+          if (appDb.getUser(process.env.CODEGEN_MONGO_USER) === null) {
+            appDb.createUser({
+              user: process.env.CODEGEN_MONGO_USER,
+              pwd: process.env.CODEGEN_MONGO_PASSWORD,
+              roles: [{role: "readWrite", db: "codegen-codes"}]
+            });
+          }
+        '
+      mongosh --quiet --tls --tlsCAFile /certs/ca.pem --host localhost:27017 \
+        --username "$$CODEGEN_MONGO_USER" --password "$$CODEGEN_MONGO_PASSWORD" --authenticationDatabase codegen-codes \
+        --eval 'db.runCommand({ping: 1}).ok'
 
   codegen-api:
     build: .
@@ -112,6 +137,21 @@ services:
       mongo-bootstrap:
         condition: service_completed_successfully
     mem_limit: 256m
+
+  edge:
+    image: nginx:1.28-alpine
+    container_name: codegen-edge
+    restart: unless-stopped
+    profiles: ["edge"]
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./deploy/nginx/certs:/etc/nginx/certs:ro
+    depends_on:
+      codegen-api:
+        condition: service_healthy
 
 volumes:
   mongodb_data:

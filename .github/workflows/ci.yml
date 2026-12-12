@@ -10,30 +10,66 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    services:
-      mongodb:
-        image: mongo:8.0
-        ports:
-          - 27017:27017
-        options: >-
-          --health-cmd "mongosh --quiet --eval 'db.adminCommand(\"ping\").ok'"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 20
-    defaults:
-      run:
-        working-directory: src
     env:
-      CODEGEN_TEST_MONGODB_URI: mongodb://localhost:27017/?directConnection=true
+      CODEGEN_TEST_MONGODB_URI: mongodb://localhost:27017/?directConnection=true&tls=true&tlsInsecure=true
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-go@v5
         with:
           go-version-file: src/go.mod
           cache-dependency-path: src/go.sum
+
+      - name: Start MongoDB with TLS
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/mongo-tls"
+          openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 2 \\
+            -keyout "$RUNNER_TEMP/mongo-tls/server.key" \\
+            -out "$RUNNER_TEMP/mongo-tls/server.crt" \\
+            -subj "/CN=localhost" \\
+            -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
+          cat "$RUNNER_TEMP/mongo-tls/server.crt" "$RUNNER_TEMP/mongo-tls/server.key" \\
+            > "$RUNNER_TEMP/mongo-tls/server.pem"
+          docker run -d --name codegen-ci-mongodb -p 27017:27017 \\
+            -v "$RUNNER_TEMP/mongo-tls:/tls:ro" mongo:8.0 \\
+            mongod --bind_ip_all --tlsMode requireTLS \\
+            --tlsCertificateKeyFile /tls/server.pem \\
+            --tlsAllowConnectionsWithoutCertificates
+          for attempt in $(seq 1 30); do
+            if docker exec codegen-ci-mongodb mongosh --quiet --tls \\
+              --tlsAllowInvalidCertificates --host localhost:27017 \\
+              --eval 'db.adminCommand("ping").ok' >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs codegen-ci-mongodb
+          exit 1
+
       - name: Download dependencies
+        working-directory: src
         run: go mod download
-      - name: Run tests with race detector
+
+      - name: Run tests with race detector (MongoDB TLS enabled)
+        working-directory: src
         run: go test -race -count=1 ./...
+
       - name: Verify formatting
+        working-directory: src
         run: test -z "$(gofmt -l .)"
+
+      - name: Validate Docker Compose configuration
+        run: |
+          cat > .env <<'EOF'
+          CODEGEN_ADMIN_TOKEN=ci-admin-token-012345678901234567890123456789
+          MONGO_ROOT_USERNAME=ci-root
+          MONGO_ROOT_PASSWORD=ci-root-password
+          CODEGEN_MONGO_USER=ci-app
+          CODEGEN_MONGO_PASSWORD=ci-app-password
+          EOF
+          docker compose config --quiet
+
+      - name: Build Compose services
+        run: |
+          docker compose build codegen-api

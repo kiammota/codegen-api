@@ -210,6 +210,47 @@ func TestServiceAuthenticationAndScopeIsolation(t *testing.T) {
 	}
 }
 
+func TestOwnerIsTrimmedBeforeStorageAndValidation(t *testing.T) {
+	store := newMemStore()
+	h := newServer(store, testLimits(), testAdminToken)
+
+	status, created := serviceRequest(t, h, "POST", "/codegen", `{"owner":"  user:1  ","digits":8}`)
+	if status != http.StatusCreated || created["owner"] != "user:1" {
+		t.Fatalf("create with padded owner = %d %v", status, created)
+	}
+	if _, exists := store.codes[scopedKey("alpha", "  user:1  ")]; exists {
+		t.Fatal("padded owner was stored without normalization")
+	}
+	if _, exists := store.codes[scopedKey("alpha", "user:1")]; !exists {
+		t.Fatal("normalized owner was not stored")
+	}
+
+	code := created["code"].(string)
+	status, result := serviceRequest(t, h, "POST", "/codegen/validate", `{"owner":" user:1 ","code":"`+code+`"}`)
+	if status != http.StatusOK || result["valid"] != true || result["owner"] != "user:1" {
+		t.Fatalf("validate with padded owner = %d %v", status, result)
+	}
+}
+
+func TestClientCannotSpoofInternalServiceHeader(t *testing.T) {
+	metrics := newRequestMetrics()
+	handler := withObservability(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}), metrics)
+	req := httptest.NewRequest(http.MethodGet, "/codegen", nil)
+	req.Header.Set("X-Codegen-Internal-Service", "forged-service")
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+
+	for key := range metrics.requests {
+		if key.service == "forged-service" {
+			t.Fatal("client-controlled internal service header affected metrics")
+		}
+		if key.service != "unknown" {
+			t.Fatalf("unexpected service label %q", key.service)
+		}
+	}
+}
+
 func TestServiceCannotBeChosenInRequestBody(t *testing.T) {
 	h := newServer(newMemStore(), testLimits(), testAdminToken)
 	status, result := serviceRequest(t, h, "POST", "/codegen", `{"service":"beta","owner":"u","digits":6}`)

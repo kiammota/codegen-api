@@ -178,7 +178,17 @@ O Compose sobe MongoDB 8 com autenticação, TLS obrigatório, volumes persisten
 docker compose up -d --build
 ```
 
-A API fica em `http://localhost:3060`. O MongoDB não possui `ports:` e só é acessível pela rede interna do Compose. Os dados e certificados são mantidos em volumes nomeados. Guarde `.env` fora do controle de versão.
+Por padrão, a API fica acessível apenas no host em `http://127.0.0.1:3060`. O MongoDB não possui `ports:` e só é acessível pela rede interna do Compose. Os dados e certificados são mantidos em volumes nomeados. Guarde `.env` fora do controle de versão.
+
+### Publicação com TLS e rate limiting
+
+Para expor a API à internet, use o serviço Nginx incluído como borda. Crie `deploy/nginx/certs/`, configure um certificado TLS válido (por exemplo, emitido pelo Let's Encrypt) e coloque os arquivos `fullchain.pem` e `privkey.pem` nesse diretório. Depois inicie o perfil de borda:
+
+```bash
+docker compose --profile edge up -d --build
+```
+
+O Nginx publica as portas 80/443, redireciona HTTP para HTTPS e aplica limite de 10 requisições por segundo por IP, com burst de 20. A API continua publicada no host somente em `127.0.0.1:3060`; não publique essa porta em interfaces externas. Ajuste `server_name` e a política de rate limiting em `deploy/nginx/default.conf` para o seu domínio e tráfego. O diretório de certificados não deve ser versionado.
 
 Para criar a primeira credencial de serviço, use o token administrativo:
 
@@ -271,7 +281,7 @@ cd src
 go test -race ./...
 ```
 
-Os testes unitários usam um store em memória. `store_integration_test.go` executa contra MongoDB real quando `CODEGEN_TEST_MONGODB_URI` estiver definido e valida índices, isolamento por serviço e migração `legacy`. O GitHub Actions inicia MongoDB 8 e executa a suíte com `-race` em cada push e pull request.
+Os testes unitários usam um store em memória. `store_integration_test.go` executa contra MongoDB real quando `CODEGEN_TEST_MONGODB_URI` estiver definido e valida índices, isolamento por serviço e migração `legacy`. O GitHub Actions inicia MongoDB 8 com TLS obrigatório e executa a suíte com `-race` em cada push e pull request. A CI também valida a configuração do Docker Compose e constrói a imagem da API.
 
 ## Segurança
 

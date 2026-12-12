@@ -13,3 +13,7 @@
 .vscode/
 .idea/
 .DS_Store
+
+# TLS private keys and certificates for the Nginx edge
+/deploy/nginx/certs/*
+!/deploy/nginx/certs/.gitkeep

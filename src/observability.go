@@ -79,6 +79,8 @@ func routeLabel(r *http.Request) string {
 
 func withObservability(next http.Handler, metrics *requestMetrics) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// This header is an internal middleware handoff, never trusted from clients.
+		r.Header.Del("X-Codegen-Internal-Service")
 		start := time.Now()
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "no-store")
